@@ -1510,7 +1510,7 @@ export function SettingsView({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Info size={18} color="var(--accent)" />
             <span>About &amp; Updates — Symphotific</span>
-            <span className="badge accent">v0.4.2</span>
+            <span className="badge accent">v0.4.3</span>
             {updateInfo && (
               <span className={`badge ${updateInfo.updateAvailable ? "hires" : "lossless"}`}>
                 {updateInfo.updateAvailable

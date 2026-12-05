@@ -233,8 +233,8 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
                 @Suppress("DEPRECATION")
                 ctx.packageManager.getPackageInfo(ctx.packageName, 0)
             }
-            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.2"
-        }.getOrDefault("0.4.2")
+            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.3"
+        }.getOrDefault("0.4.3")
     }
 
     fun checkForUpdates(silent: Boolean = false) {

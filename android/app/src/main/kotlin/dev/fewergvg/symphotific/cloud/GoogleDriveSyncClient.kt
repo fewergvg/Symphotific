@@ -1205,7 +1205,7 @@ class GoogleDriveSyncClient(
     }
 
     companion object {
-        private const val USER_AGENT = "Symphotific-Android/0.4.2"
+        private const val USER_AGENT = "Symphotific-Android/0.4.3"
         private const val GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
         private const val DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"

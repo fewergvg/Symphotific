@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Symphotific",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "identifier": "dev.fewergvg.symphotific",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,7 +25,7 @@
       "csp": null,
       "assetProtocol": {
         "enable": true,
-        "scope": ["$CACHE/**", "$HOME/**", "$APPLOCALDATA/**"]
+        "scope": ["$CACHE/**", "$DATA/**", "$LOCALDATA/**", "$APPLOCALDATA/**", "$HOME/**"]
       }
     }
   },

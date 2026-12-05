@@ -940,6 +940,13 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            let _ = std::fs::create_dir_all(library::data_dir());
+            let _ = std::fs::create_dir_all(library::playlist_covers_dir());
+            let _ = std::fs::create_dir_all(library::track_canvases_dir());
+            let _ = std::fs::create_dir_all(library::cache_dir());
+            let asset_scope = app.asset_protocol_scope();
+            let _ = asset_scope.allow_directory(library::data_dir(), true);
+            let _ = asset_scope.allow_directory(library::cache_dir(), true);
             if let Some(icon_path) = custom_icon_on_boot.as_deref() {
                 let p = std::path::Path::new(icon_path);
                 if p.is_file() {
