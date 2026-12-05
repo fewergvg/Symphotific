@@ -415,6 +415,38 @@ export interface ConnectStatePayload {
   enabled: boolean;
 }
 
+export type DiscordBannerMode =
+  | "album-art-or-banner"
+  | "custom-banner"
+  | "custom-banner-with-art-badge";
+
+export interface DiscordRpcSettings {
+  enabled: boolean;
+  clientId: string;
+  bannerMode: DiscordBannerMode;
+  customBannerUrl: string;
+  customBannerLocalPath?: string | null;
+  customBannerFileId?: string | null;
+  customBannerText: string;
+  smallImageUrl: string;
+  smallImageText: string;
+  showTimestamps: boolean;
+  showAudioSpec: boolean;
+  showPaused: boolean;
+  showRemoteDevices: boolean;
+  button1Label: string;
+  button1Url: string;
+  button2Label: string;
+  button2Url: string;
+}
+
+export interface DiscordRpcStatus {
+  connected: boolean;
+  socketPath: string | null;
+  activeSummary: string;
+  lastError: string | null;
+}
+
 export interface AppSettings {
   musicDirs: string[];
   theme: ThemeMode;
@@ -439,6 +471,7 @@ export interface AppSettings {
   homeLayout: HomeLayoutSettings;
   spotifyCanvas: SpotifyCanvasSettings;
   connect?: ConnectSettings;
+  discord?: DiscordRpcSettings;
 }
 
 export interface ListeningLogEntry {

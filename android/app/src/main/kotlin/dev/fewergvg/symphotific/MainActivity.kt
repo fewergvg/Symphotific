@@ -60,6 +60,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickDiscordBannerLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setDiscordBannerFromUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         hasAudioPermission.value = checkAudioPermission()
@@ -86,6 +94,7 @@ class MainActivity : ComponentActivity() {
                         pendingCanvasTrackPath = path
                         pickTrackCanvasLauncher.launch("image/*")
                     },
+                    onPickDiscordBanner = { pickDiscordBannerLauncher.launch("image/*") },
                 )
             }
         }

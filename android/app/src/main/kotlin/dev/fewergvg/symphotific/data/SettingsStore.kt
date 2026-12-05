@@ -88,6 +88,24 @@ class SettingsStore(context: Context) {
             connectDeviceId = connectDevId,
             connectDeviceName = connectDevName,
             connectToken = connectTok,
+            discordEnabled = prefs.getBoolean("discord_enabled", true),
+            discordClientId = prefs.getString("discord_client_id", "") ?: "",
+            discordBannerMode = prefs.getString("discord_banner_mode", "album-art-or-banner") ?: "album-art-or-banner",
+            discordCustomBannerUrl = prefs.getString("discord_custom_banner_url", "") ?: "",
+            discordCustomBannerLocalPath = prefs.getString("discord_custom_banner_local_path", null),
+            discordCustomBannerFileId = prefs.getString("discord_custom_banner_file_id", null),
+            discordCustomBannerText = prefs.getString("discord_custom_banner_text", "") ?: "",
+            discordSmallImageUrl = prefs.getString("discord_small_image_url", "") ?: "",
+            discordSmallImageText = prefs.getString("discord_small_image_text", "") ?: "",
+            discordShowTimestamps = prefs.getBoolean("discord_show_timestamps", true),
+            discordShowAudioSpec = prefs.getBoolean("discord_show_audio_spec", true),
+            discordShowPaused = prefs.getBoolean("discord_show_paused", false),
+            discordShowRemoteDevices = prefs.getBoolean("discord_show_remote_devices", true),
+            discordButton1Label = prefs.getString("discord_btn1_label", "") ?: "",
+            discordButton1Url = prefs.getString("discord_btn1_url", "") ?: "",
+            discordButton2Label = prefs.getString("discord_btn2_label", "Symphotific") ?: "Symphotific",
+            discordButton2Url = prefs.getString("discord_btn2_url", "https://github.com/fewergvg/Symphotific")
+                ?: "https://github.com/fewergvg/Symphotific",
         )
     }
 
@@ -130,7 +148,24 @@ class SettingsStore(context: Context) {
             .putBoolean("canvas_show_visualizer", s.canvasShowVisualizer)
             .putBoolean("canvas_prefer_spotify_art", s.canvasPreferSpotifyArt)
             .putBoolean("connect_enabled", s.connectEnabled)
+            .putBoolean("discord_enabled", s.discordEnabled)
+            .putString("discord_client_id", s.discordClientId)
+            .putString("discord_banner_mode", s.discordBannerMode)
+            .putString("discord_custom_banner_url", s.discordCustomBannerUrl)
+            .putString("discord_custom_banner_text", s.discordCustomBannerText)
+            .putString("discord_small_image_url", s.discordSmallImageUrl)
+            .putString("discord_small_image_text", s.discordSmallImageText)
+            .putBoolean("discord_show_timestamps", s.discordShowTimestamps)
+            .putBoolean("discord_show_audio_spec", s.discordShowAudioSpec)
+            .putBoolean("discord_show_paused", s.discordShowPaused)
+            .putBoolean("discord_show_remote_devices", s.discordShowRemoteDevices)
+            .putString("discord_btn1_label", s.discordButton1Label)
+            .putString("discord_btn1_url", s.discordButton1Url)
+            .putString("discord_btn2_label", s.discordButton2Label)
+            .putString("discord_btn2_url", s.discordButton2Url)
             .apply {
+                putNullableString("discord_custom_banner_local_path", s.discordCustomBannerLocalPath)
+                putNullableString("discord_custom_banner_file_id", s.discordCustomBannerFileId)
                 if (s.connectDeviceId.isNotBlank()) putString("connect_device_id", s.connectDeviceId)
                 if (s.connectDeviceName.isNotBlank()) putString("connect_device_name", s.connectDeviceName)
                 if (s.connectToken.isNotBlank()) putString("connect_token", s.connectToken)

@@ -3,12 +3,17 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
   AppSettings,
   ConnectStatePayload,
+  DiscordBannerMode,
+  DiscordRpcSettings,
+  DiscordRpcStatus,
   GDriveStatus,
   LastFmAuthToken,
   LastFmStatus,
   ScanProgress,
   SpotifyCanvasStyle,
+  SpotifyTrackVisual,
   ThemeMode,
+  Track,
   UpdateDownloadProgress,
   UpdateInfo,
 } from "../types";
@@ -23,6 +28,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSync,
+  Gamepad2,
   ImagePlus,
   Info,
   Keyboard,
@@ -49,6 +55,8 @@ interface Props {
   gdriveStatus: GDriveStatus | null;
   syncingDrive: boolean;
   connectState?: ConnectStatePayload | null;
+  currentTrack?: Track | null;
+  trackVisual?: SpotifyTrackVisual | null;
   updateInfo: UpdateInfo | null;
   checkingUpdates: boolean;
   installingUpdate: boolean;
@@ -75,6 +83,8 @@ export function SettingsView({
   gdriveStatus,
   syncingDrive,
   connectState,
+  currentTrack,
+  trackVisual,
   updateInfo,
   checkingUpdates,
   installingUpdate,
@@ -123,9 +133,34 @@ export function SettingsView({
   const [spotifyBusy, setSpotifyBusy] = useState(false);
   const [spotifyMsg, setSpotifyMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
+  // Discord Rich Presence & Custom Banner state
+  const [discordStatus, setDiscordStatus] = useState<DiscordRpcStatus | null>(null);
+  const [discordBusy, setDiscordBusy] = useState(false);
+  const [discordMsg, setDiscordMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+
   const gdriveConnected = Boolean(gdriveStatus?.connected);
   const gdriveEmail = gdriveStatus?.userEmail ?? null;
   const gdriveName = gdriveStatus?.userName ?? null;
+
+  const discordCfg: DiscordRpcSettings = settings.discord || {
+    enabled: true,
+    clientId: "",
+    bannerMode: "album-art-or-banner",
+    customBannerUrl: "",
+    customBannerLocalPath: null,
+    customBannerFileId: null,
+    customBannerText: "",
+    smallImageUrl: "",
+    smallImageText: "",
+    showTimestamps: true,
+    showAudioSpec: true,
+    showPaused: false,
+    showRemoteDevices: true,
+    button1Label: "",
+    button1Url: "",
+    button2Label: "Symphotific",
+    button2Url: "https://github.com/fewergvg/Symphotific",
+  };
 
   useEffect(() => {
     setApiKey(settings.lastfm?.apiKey || "");
@@ -146,6 +181,84 @@ export function SettingsView({
       .then(setLfmStatus)
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const poll = () => {
+      invoke<DiscordRpcStatus>("discord_get_status")
+        .then((st) => {
+          if (active) setDiscordStatus(st);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  const updateDiscord = (patch: Partial<DiscordRpcSettings>) => {
+    onUpdateSettings({
+      ...settings,
+      discord: { ...discordCfg, ...patch },
+    });
+  };
+
+  const handleTestDiscord = async () => {
+    setDiscordBusy(true);
+    setDiscordMsg(null);
+    try {
+      const st = await invoke<DiscordRpcStatus>("discord_test_connection", {
+        clientId: discordCfg.clientId.trim() || null,
+      });
+      setDiscordStatus(st);
+      setDiscordMsg({ text: `Connected via ${st.socketPath || "Discord IPC"}!` });
+    } catch (e) {
+      setDiscordMsg({ text: String(e), isError: true });
+    } finally {
+      setDiscordBusy(false);
+    }
+  };
+
+  const handleUploadDiscordBanner = async () => {
+    setDiscordBusy(true);
+    setDiscordMsg(null);
+    try {
+      const updated = await invoke<AppSettings | null>("pick_and_set_discord_banner");
+      if (updated) {
+        await onRefreshSettings();
+        if (updated.discord?.customBannerUrl) {
+          setDiscordMsg({
+            text: "Custom banner uploaded to Google Drive (public link ready for Discord)!",
+          });
+        } else {
+          setDiscordMsg({
+            text: "Banner saved locally. Sign in with Google Drive (or paste an HTTPS GIF/image URL) so Discord desktop can display it publicly.",
+          });
+        }
+      }
+    } catch (e) {
+      setDiscordMsg({ text: String(e), isError: true });
+    } finally {
+      setDiscordBusy(false);
+    }
+  };
+
+  const handleClearDiscordBanner = async () => {
+    setDiscordBusy(true);
+    setDiscordMsg(null);
+    try {
+      await invoke<AppSettings>("clear_discord_banner");
+      await onRefreshSettings();
+      setDiscordMsg({ text: "Custom Discord banner cleared." });
+    } catch (e) {
+      setDiscordMsg({ text: String(e), isError: true });
+    } finally {
+      setDiscordBusy(false);
+    }
+  };
 
   const addDir = (dir: string) => {
     const trimmed = dir.trim();
@@ -1297,6 +1410,329 @@ export function SettingsView({
         </div>
       </div>
 
+      {/* Discord Rich Presence & Custom Banner */}
+      <div className="card">
+        <div className="card-heading" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Gamepad2 size={18} color="var(--accent)" />
+            <span>Discord Rich Presence &amp; Custom Banner</span>
+            <span className={`badge ${discordStatus?.connected ? "lossless" : ""}`}>
+              {discordStatus?.connected
+                ? "Discord Connected"
+                : discordCfg.enabled
+                  ? discordCfg.clientId.trim()
+                    ? "Waiting for Discord"
+                    : "Setup Client ID"
+                  : "Disabled"}
+            </span>
+          </div>
+          <button
+            className="pill-btn sm primary"
+            disabled={discordBusy || !discordCfg.clientId.trim()}
+            onClick={handleTestDiscord}
+          >
+            <RefreshCw size={13} className={discordBusy ? "spin" : ""} />
+            {discordBusy ? "Connecting..." : "Test / Reconnect"}
+          </button>
+        </div>
+
+        {/* Live Discord Rich Presence Preview */}
+        {(() => {
+          const previewBannerSrc = discordCfg.customBannerLocalPath
+            ? convertFileSrc(discordCfg.customBannerLocalPath)
+            : discordCfg.customBannerUrl.trim() || null;
+          const previewArtSrc =
+            trackVisual?.albumArtUrl ||
+            (currentTrack?.coverPath ? convertFileSrc(currentTrack.coverPath) : null);
+          const usingBanner =
+            discordCfg.bannerMode === "custom-banner" ||
+            discordCfg.bannerMode === "custom-banner-with-art-badge" ||
+            !previewArtSrc;
+          const largeSrc = usingBanner ? previewBannerSrc || previewArtSrc : previewArtSrc;
+          const smallSrc =
+            discordCfg.bannerMode === "custom-banner-with-art-badge"
+              ? previewArtSrc || discordCfg.smallImageUrl.trim() || null
+              : discordCfg.bannerMode === "album-art-or-banner" && previewArtSrc && previewBannerSrc
+                ? previewBannerSrc
+                : discordCfg.smallImageUrl.trim() || null;
+          const pTitle = currentTrack?.title || "Midnight City (Hi-Res Master)";
+          const pArtist = currentTrack?.artist || "M83";
+          const pSpec = currentTrack
+            ? `${currentTrack.format}${currentTrack.bitDepth ? ` ${currentTrack.bitDepth}-bit` : ""}${currentTrack.sampleRate ? ` ${Math.round(currentTrack.sampleRate / 100) / 10}kHz` : ""}`
+            : "FLAC 24-bit 96kHz";
+          const btn1Lbl = discordCfg.button1Label.trim() || (trackVisual?.spotifyUrl ? "Listen on Spotify" : "");
+          const btn2Lbl = discordCfg.button2Label.trim();
+          return (
+            <div
+              style={{
+                marginTop: 12,
+                padding: 12,
+                borderRadius: 14,
+                background: "rgba(18, 20, 28, 0.72)",
+                border: "1px solid rgba(255,255,255,0.08)",
+                display: "flex",
+                gap: 14,
+                alignItems: "center",
+                flexWrap: "wrap",
+              }}
+            >
+              <div
+                style={{
+                  position: "relative",
+                  width: discordCfg.bannerMode === "custom-banner" || (usingBanner && previewBannerSrc) ? 148 : 76,
+                  height: 76,
+                  borderRadius: 10,
+                  overflow: "hidden",
+                  background: "rgba(124,134,255,0.18)",
+                  flexShrink: 0,
+                  display: "grid",
+                  placeItems: "center",
+                }}
+              >
+                {largeSrc ? (
+                  <img
+                    src={largeSrc}
+                    alt="Discord Banner Preview"
+                    style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                  />
+                ) : (
+                  <Gamepad2 size={28} color="var(--accent)" />
+                )}
+                {smallSrc && (
+                  <img
+                    src={smallSrc}
+                    alt="Badge"
+                    style={{
+                      position: "absolute",
+                      right: 4,
+                      bottom: 4,
+                      width: 24,
+                      height: 24,
+                      borderRadius: "50%",
+                      objectFit: "cover",
+                      border: "2px solid #12141c",
+                    }}
+                  />
+                )}
+              </div>
+
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <div style={{ fontSize: 10.5, fontWeight: 800, letterSpacing: "0.06em", color: "#34d399" }}>
+                  LISTENING TO SYMPHOTIFIC
+                </div>
+                <div style={{ fontSize: 14.5, fontWeight: 700, marginTop: 2 }}>{pTitle}</div>
+                <div className="track-sub" style={{ marginTop: 2 }}>
+                  {pArtist}
+                  {discordCfg.showAudioSpec ? ` • ${pSpec}` : ""}
+                </div>
+                {discordCfg.showTimestamps && (
+                  <div
+                    style={{
+                      marginTop: 6,
+                      height: 4,
+                      borderRadius: 99,
+                      background: "rgba(255,255,255,0.12)",
+                      overflow: "hidden",
+                      maxWidth: 260,
+                    }}
+                  >
+                    <div style={{ width: "42%", height: "100%", background: "var(--accent)" }} />
+                  </div>
+                )}
+                {(btn1Lbl || btn2Lbl) && (
+                  <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                    {btn1Lbl && <span className="badge">{btn1Lbl}</span>}
+                    {btn2Lbl && <span className="badge">{btn2Lbl}</span>}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        <div className="setting-row" style={{ marginTop: 12 }}>
+          <div style={{ flex: 1 }}>
+            <div className="setting-title">Enable Discord Rich Presence</div>
+            <div className="setting-desc">
+              {discordStatus?.activeSummary
+                ? `Status: ${discordStatus.activeSummary}`
+                : "Shows live track, audio spec, timestamps, and your custom banner on Discord."}
+            </div>
+          </div>
+          <button
+            className={`m3-switch ${discordCfg.enabled ? "on" : ""}`}
+            onClick={() => updateDiscord({ enabled: !discordCfg.enabled })}
+          >
+            <span className="m3-switch-thumb" />
+          </button>
+        </div>
+
+        <div className="divider" />
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+          <div className="track-sub" style={{ whiteSpace: "normal", lineHeight: 1.45 }}>
+            1. Create a free app at <code>discord.com/developers/applications</code> (name it <strong>Symphotific</strong>) and copy its <strong>Application ID</strong>.
+          </div>
+          <input
+            className="lastfm-input"
+            placeholder="Discord Application ID (e.g. 1234567890123456789)"
+            value={discordCfg.clientId}
+            onChange={(e) => updateDiscord({ clientId: e.target.value })}
+          />
+        </div>
+
+        <div className="divider" style={{ marginTop: 12 }} />
+
+        <div className="setting-row">
+          <div style={{ flex: 1 }}>
+            <div className="setting-title">Custom Banner Display Mode</div>
+            <div className="setting-desc">Choose how your custom banner image/GIF pairs with album artwork.</div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {(
+              [
+                ["album-art-or-banner", "Album Art + Banner"],
+                ["custom-banner", "Always Custom Banner"],
+                ["custom-banner-with-art-badge", "Banner + Art Badge"],
+              ] as [DiscordBannerMode, string][]
+            ).map(([modeId, label]) => (
+              <button
+                key={modeId}
+                className={`pill-btn sm ${discordCfg.bannerMode === modeId ? "primary" : ""}`}
+                onClick={() => updateDiscord({ bannerMode: modeId })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="divider" />
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <div>
+              <div className="setting-title">Custom Banner Image or Animated GIF</div>
+              <div className="setting-desc">
+                Paste any direct <code>https://</code> image/GIF URL (or Google Drive share link), or upload an image file (hosted publicly in your Google Drive when signed in).
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                className="pill-btn sm primary"
+                disabled={discordBusy}
+                onClick={handleUploadDiscordBanner}
+              >
+                <ImagePlus size={14} />
+                Upload Banner
+              </button>
+              {(discordCfg.customBannerUrl || discordCfg.customBannerLocalPath) && (
+                <button
+                  className="pill-btn sm"
+                  disabled={discordBusy}
+                  onClick={handleClearDiscordBanner}
+                >
+                  <Trash2 size={14} />
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="lastfm-form-grid">
+            <input
+              className="lastfm-input"
+              placeholder="Custom Banner Image / GIF URL (https://...)"
+              value={discordCfg.customBannerUrl}
+              onChange={(e) => updateDiscord({ customBannerUrl: e.target.value })}
+            />
+            <input
+              className="lastfm-input"
+              placeholder="Banner Hover Text (optional)"
+              value={discordCfg.customBannerText}
+              onChange={(e) => updateDiscord({ customBannerText: e.target.value })}
+            />
+          </div>
+
+          <div className="lastfm-form-grid">
+            <input
+              className="lastfm-input"
+              placeholder="Small Badge URL or Asset Key (optional)"
+              value={discordCfg.smallImageUrl}
+              onChange={(e) => updateDiscord({ smallImageUrl: e.target.value })}
+            />
+            <input
+              className="lastfm-input"
+              placeholder="Small Badge Hover Text (optional)"
+              value={discordCfg.smallImageText}
+              onChange={(e) => updateDiscord({ smallImageText: e.target.value })}
+            />
+          </div>
+
+          <div className="lastfm-form-grid">
+            <input
+              className="lastfm-input"
+              placeholder="Button 1 Label (blank = auto Spotify link)"
+              value={discordCfg.button1Label}
+              onChange={(e) => updateDiscord({ button1Label: e.target.value })}
+            />
+            <input
+              className="lastfm-input"
+              placeholder="Button 1 URL (https://...)"
+              value={discordCfg.button1Url}
+              onChange={(e) => updateDiscord({ button1Url: e.target.value })}
+            />
+          </div>
+
+          <div className="lastfm-form-grid">
+            <input
+              className="lastfm-input"
+              placeholder="Button 2 Label (e.g. Symphotific)"
+              value={discordCfg.button2Label}
+              onChange={(e) => updateDiscord({ button2Label: e.target.value })}
+            />
+            <input
+              className="lastfm-input"
+              placeholder="Button 2 URL (https://...)"
+              value={discordCfg.button2Url}
+              onChange={(e) => updateDiscord({ button2Url: e.target.value })}
+            />
+          </div>
+        </div>
+
+        <div className="divider" style={{ marginTop: 12 }} />
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginTop: 10 }}>
+          {(
+            [
+              ["showTimestamps", "Show Live Progress Bar", discordCfg.showTimestamps],
+              ["showAudioSpec", "Show FLAC / Sample Rate", discordCfg.showAudioSpec],
+              ["showPaused", "Keep Presence When Paused", discordCfg.showPaused],
+              ["showRemoteDevices", "Show Phone Playback via Connect", discordCfg.showRemoteDevices],
+            ] as [keyof DiscordRpcSettings, string, boolean][]
+          ).map(([key, label, active]) => (
+            <div key={String(key)} className="setting-row" style={{ padding: "4px 0" }}>
+              <span className="setting-title" style={{ fontSize: 13 }}>{label}</span>
+              <button
+                className={`m3-switch ${active ? "on" : ""}`}
+                onClick={() => updateDiscord({ [key]: !active } as Partial<DiscordRpcSettings>)}
+              >
+                <span className="m3-switch-thumb" />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {(discordMsg || discordStatus?.lastError) && (
+          <div
+            className={`lastfm-status-msg ${discordMsg?.isError || (!discordMsg && discordStatus?.lastError) ? "error" : ""}`}
+            style={{ marginTop: 10 }}
+          >
+            {discordMsg?.text || discordStatus?.lastError}
+          </div>
+        )}
+      </div>
+
       {/* Last.fm Scrobbling */}
       <div className="card">
         <div className="card-heading" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
@@ -1594,7 +2030,7 @@ export function SettingsView({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Info size={18} color="var(--accent)" />
             <span>About &amp; Updates — Symphotific</span>
-            <span className="badge accent">v0.4.4</span>
+            <span className="badge accent">v0.4.5</span>
             {updateInfo && (
               <span className={`badge ${updateInfo.updateAvailable ? "hires" : "lossless"}`}>
                 {updateInfo.updateAvailable

@@ -500,4 +500,50 @@ class SymphotificUnitTest {
         assertTrue(changed)
         assertEquals("tok_shared_123", mergedSettings.connectToken)
     }
+
+    @Test
+    fun merges_discord_rpc_and_custom_banner_settings_from_cloud_profile() {
+        val local = dev.fewergvg.symphotific.model.AppSettings(
+            discordCustomBannerLocalPath = "/data/user/0/dev.fewergvg.symphotific/files/local_banner.png"
+        )
+        val profileJson = org.json.JSONObject(
+            """
+            {
+              "updatedAt": 1796550000,
+              "settings": {
+                "discord": {
+                  "enabled": true,
+                  "clientId": "1234567890123456",
+                  "bannerMode": "custom-banner-with-art-badge",
+                  "customBannerUrl": "https://lh3.googleusercontent.com/d/bannerFileId1",
+                  "customBannerFileId": "bannerFileId1",
+                  "customBannerText": "fewergvg Showcase",
+                  "smallImageUrl": "https://cdn.example.com/badge.png",
+                  "smallImageText": "Hi-Res FLAC",
+                  "showTimestamps": true,
+                  "showAudioSpec": false,
+                  "showPaused": true,
+                  "showRemoteDevices": true,
+                  "button1Label": "Listen Along",
+                  "button1Url": "https://symphotific.app",
+                  "button2Label": "GitHub",
+                  "button2Url": "https://github.com/fewergvg/Symphotific"
+                }
+              }
+            }
+            """.trimIndent()
+        )
+        val (merged, changed) = GoogleDriveSyncClient.mergeRemoteProfileIntoSettings(local, 0L, profileJson)
+        assertTrue(changed)
+        assertEquals("1234567890123456", merged.discordClientId)
+        assertEquals("custom-banner-with-art-badge", merged.discordBannerMode)
+        assertEquals("https://lh3.googleusercontent.com/d/bannerFileId1", merged.discordCustomBannerUrl)
+        assertEquals("bannerFileId1", merged.discordCustomBannerFileId)
+        assertEquals("fewergvg Showcase", merged.discordCustomBannerText)
+        assertFalse(merged.discordShowAudioSpec)
+        assertTrue(merged.discordShowPaused)
+        assertEquals("Listen Along", merged.discordButton1Label)
+        // Local device path must never be wiped by remote sync
+        assertEquals("/data/user/0/dev.fewergvg.symphotific/files/local_banner.png", merged.discordCustomBannerLocalPath)
+    }
 }

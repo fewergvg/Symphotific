@@ -927,6 +927,26 @@ class GoogleDriveSyncClient(
             if (settings.connectToken.isNotBlank()) {
                 put("connectToken", settings.connectToken.trim())
             }
+            put("discord", JSONObject().apply {
+                put("enabled", settings.discordEnabled)
+                put("clientId", settings.discordClientId)
+                put("bannerMode", settings.discordBannerMode)
+                put("customBannerUrl", settings.discordCustomBannerUrl)
+                if (!settings.discordCustomBannerFileId.isNullOrBlank()) {
+                    put("customBannerFileId", settings.discordCustomBannerFileId)
+                }
+                put("customBannerText", settings.discordCustomBannerText)
+                put("smallImageUrl", settings.discordSmallImageUrl)
+                put("smallImageText", settings.discordSmallImageText)
+                put("showTimestamps", settings.discordShowTimestamps)
+                put("showAudioSpec", settings.discordShowAudioSpec)
+                put("showPaused", settings.discordShowPaused)
+                put("showRemoteDevices", settings.discordShowRemoteDevices)
+                put("button1Label", settings.discordButton1Label)
+                put("button1Url", settings.discordButton1Url)
+                put("button2Label", settings.discordButton2Label)
+                put("button2Url", settings.discordButton2Url)
+            })
             put("gemini", geminiObj)
             put("spotifyCanvas", spotifyObj)
             existingRemoteJson?.optJSONObject("settings")?.optJSONObject("lastfm")?.let {
@@ -997,6 +1017,80 @@ class GoogleDriveSyncClient(
             fileName = fileName,
             payloadJson = payloadJson,
         )
+    }
+
+    suspend fun uploadPublicBannerImage(
+        fileName: String,
+        contentType: String,
+        bytes: ByteArray,
+        previousFileId: String?,
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val token = ensureAccessToken()
+        val folderId = findOrCreateBackupFolder(token)
+        val boundary = "symphotific_android_discord_banner_boundary"
+        val metaJson = JSONObject().apply {
+            put("name", fileName)
+            put("parents", JSONArray().put(folderId))
+        }.toString()
+
+        val headerBytes = buildString {
+            append("--$boundary\r\n")
+            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            append(metaJson)
+            append("\r\n--$boundary\r\n")
+            append("Content-Type: $contentType\r\n\r\n")
+        }.toByteArray(Charsets.UTF_8)
+        val footerBytes = "\r\n--$boundary--".toByteArray(Charsets.UTF_8)
+        val payload = ByteArray(headerBytes.size + bytes.size + footerBytes.size).apply {
+            System.arraycopy(headerBytes, 0, this, 0, headerBytes.size)
+            System.arraycopy(bytes, 0, this, headerBytes.size, bytes.size)
+            System.arraycopy(footerBytes, 0, this, headerBytes.size + bytes.size, footerBytes.size)
+        }
+
+        val req = Request.Builder()
+            .url("$DRIVE_UPLOAD_BASE/files?uploadType=multipart")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", USER_AGENT)
+            .header("Content-Type", "multipart/related; boundary=$boundary")
+            .post(payload.toRequestBody("multipart/related; boundary=$boundary".toMediaType()))
+            .build()
+
+        val fileId = http.newCall(req).execute().use { r ->
+            val respText = r.body?.string().orEmpty()
+            if (!r.isSuccessful) error(formatGoogleError(r.code, respText))
+            JSONObject(respText).optString("id").takeIf { it.isNotBlank() }
+                ?: error("Drive banner upload succeeded without returning file ID")
+        }
+
+        val permReq = Request.Builder()
+            .url("$DRIVE_API_BASE/files/$fileId/permissions")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", USER_AGENT)
+            .post(
+                JSONObject().put("role", "reader").put("type", "anyone")
+                    .toString()
+                    .toRequestBody("application/json; charset=UTF-8".toMediaType())
+            )
+            .build()
+        http.newCall(permReq).execute().use { pr ->
+            val pBody = pr.body?.string().orEmpty()
+            if (!pr.isSuccessful) error(formatGoogleError(pr.code, pBody))
+        }
+
+        val prev = previousFileId?.trim().orEmpty()
+        if (prev.isNotEmpty() && prev != fileId) {
+            runCatching {
+                val delReq = Request.Builder()
+                    .url("$DRIVE_API_BASE/files/$prev")
+                    .header("Authorization", "Bearer $token")
+                    .header("User-Agent", USER_AGENT)
+                    .delete()
+                    .build()
+                http.newCall(delReq).execute().close()
+            }
+        }
+
+        fileId to "https://lh3.googleusercontent.com/d/$fileId"
     }
 
     private suspend fun findExistingFileByNames(
@@ -1245,7 +1339,7 @@ class GoogleDriveSyncClient(
     }
 
     companion object {
-        private const val USER_AGENT = "Symphotific-Android/0.4.4"
+        private const val USER_AGENT = "Symphotific-Android/0.4.5"
         private const val GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
         private const val DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
@@ -1378,6 +1472,41 @@ class GoogleDriveSyncClient(
                         showHeroStats = rh.optBoolean("showHeroStats", currentHome.showHeroStats),
                     )
                     next = next.copy(homeLayoutJson = SettingsStore.encodeHomeLayout(updatedHome))
+                    changed = true
+                }
+            }
+
+            rs.optJSONObject("discord")?.let { rd ->
+                val rCid = rd.optString("clientId", "").trim()
+                if (rCid.isNotEmpty() && (next.discordClientId.isBlank() || (remoteNewer && next.discordClientId != rCid))) {
+                    next = next.copy(discordClientId = rCid)
+                    changed = true
+                }
+                val rBannerUrl = rd.optString("customBannerUrl", "").trim()
+                if (rBannerUrl.isNotEmpty() && (next.discordCustomBannerUrl.isBlank() || (remoteNewer && next.discordCustomBannerUrl != rBannerUrl))) {
+                    next = next.copy(discordCustomBannerUrl = rBannerUrl)
+                    changed = true
+                }
+                if (remoteNewer) {
+                    val fileIdOpt = rd.optString("customBannerFileId", "").takeIf { it.isNotBlank() }
+                        ?: next.discordCustomBannerFileId
+                    next = next.copy(
+                        discordEnabled = rd.optBoolean("enabled", next.discordEnabled),
+                        discordBannerMode = rd.optString("bannerMode", next.discordBannerMode).ifBlank { next.discordBannerMode },
+                        discordCustomBannerUrl = rBannerUrl.ifEmpty { next.discordCustomBannerUrl },
+                        discordCustomBannerFileId = fileIdOpt,
+                        discordCustomBannerText = rd.optString("customBannerText", next.discordCustomBannerText),
+                        discordSmallImageUrl = rd.optString("smallImageUrl", next.discordSmallImageUrl),
+                        discordSmallImageText = rd.optString("smallImageText", next.discordSmallImageText),
+                        discordShowTimestamps = rd.optBoolean("showTimestamps", next.discordShowTimestamps),
+                        discordShowAudioSpec = rd.optBoolean("showAudioSpec", next.discordShowAudioSpec),
+                        discordShowPaused = rd.optBoolean("showPaused", next.discordShowPaused),
+                        discordShowRemoteDevices = rd.optBoolean("showRemoteDevices", next.discordShowRemoteDevices),
+                        discordButton1Label = rd.optString("button1Label", next.discordButton1Label),
+                        discordButton1Url = rd.optString("button1Url", next.discordButton1Url),
+                        discordButton2Label = rd.optString("button2Label", next.discordButton2Label),
+                        discordButton2Url = rd.optString("button2Url", next.discordButton2Url),
+                    )
                     changed = true
                 }
             }

@@ -1,7 +1,7 @@
 use crate::library;
 use crate::models::{
-    AppSettings, GDriveBackupResult, GDriveCredentials, GDriveDownloadProgress, GDriveItem,
-    GDriveProfileSyncResult, GDriveRestoreResult, GDriveStatus, GDriveSyncResult,
+    AppSettings, DiscordRpcSettings, GDriveBackupResult, GDriveCredentials, GDriveDownloadProgress,
+    GDriveItem, GDriveProfileSyncResult, GDriveRestoreResult, GDriveStatus, GDriveSyncResult,
     GeminiLyricsSettings, HomeSectionConfig, LastFmSettings, ListeningLogEntry, Playlist,
     SpotifyCanvasSettings, Track,
 };
@@ -321,7 +321,7 @@ fn prune_cache_if_needed(max_cache_mb: u64, keep_path: &Path) {
 
 pub(crate) fn drive_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.4")
+        .user_agent("Symphotific/0.4.5")
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| e.to_string())
@@ -1438,6 +1438,7 @@ pub struct CloudProfileSettings {
     pub gdrive_max_cache_mb: Option<u64>,
     pub gdrive_preload_count: Option<u8>,
     pub connect_token: Option<String>,
+    pub discord: Option<DiscordRpcSettings>,
     pub gemini: Option<GeminiLyricsSettings>,
     pub spotify_canvas: Option<SpotifyCanvasSettings>,
     pub lastfm: Option<LastFmSettings>,
@@ -1616,6 +1617,24 @@ pub fn merge_cloud_profile_settings(
                 changed = true;
             }
         }
+        if let Some(ref rd) = remote.settings.discord {
+            if fill_str_if_blank(&mut next.discord.client_id, &rd.client_id, remote_newer) {
+                changed = true;
+            }
+            if fill_str_if_blank(&mut next.discord.custom_banner_url, &rd.custom_banner_url, remote_newer) {
+                changed = true;
+            }
+            if fill_str_if_blank(&mut next.discord.small_image_url, &rd.small_image_url, remote_newer) {
+                changed = true;
+            }
+            if remote_newer {
+                let local_banner = next.discord.custom_banner_local_path.clone();
+                let mut merged_discord = rd.clone();
+                merged_discord.custom_banner_local_path = local_banner;
+                next.discord = merged_discord;
+                changed = true;
+            }
+        }
         if let Some(ref rh) = remote.settings.home_layout {
             if !rh.sections.is_empty() {
                 let mut merged_sections = Vec::new();
@@ -1731,6 +1750,74 @@ pub(crate) async fn upload_drive_json_file(
         .ok_or_else(|| "Google Drive upload succeeded without returning file ID".to_string())
 }
 
+pub async fn upload_public_banner_image(
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+    previous_file_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let token = ensure_access_token().await?;
+    let client = drive_http_client(45)?;
+    let folder_id = find_or_create_backup_folder(&client, &token).await?;
+
+    let boundary = "symphotific_discord_banner_boundary";
+    let meta_json = json!({
+        "name": file_name,
+        "parents": [folder_id]
+    })
+    .to_string();
+    let body = build_multipart_related_body(&meta_json, content_type, bytes, boundary);
+    let url = format!("{}/files?uploadType=multipart", DRIVE_UPLOAD_BASE);
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .header("Content-Type", format!("multipart/related; boundary={}", boundary))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed uploading banner to Google Drive: {}", e))?;
+
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format_google_error(status, &text));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let file_id = v
+        .get("id")
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| "Drive banner upload succeeded without returning file ID".to_string())?
+        .to_string();
+
+    // Make anyone-with-link reader so Discord's CDN proxy can fetch the image URL directly
+    let perm_resp = client
+        .post(format!("{}/files/{}/permissions", DRIVE_API_BASE, file_id))
+        .bearer_auth(&token)
+        .json(&json!({
+            "role": "reader",
+            "type": "anyone"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Failed setting public read permission on banner: {}", e))?;
+    if !perm_resp.status().is_success() {
+        let p_status = perm_resp.status();
+        let p_body = perm_resp.text().await.unwrap_or_default();
+        return Err(format_google_error(p_status, &p_body));
+    }
+
+    if let Some(old_id) = previous_file_id.map(str::trim).filter(|s| !s.is_empty() && *s != file_id) {
+        let _ = client
+            .delete(format!("{}/files/{}", DRIVE_API_BASE, old_id))
+            .bearer_auth(&token)
+            .send()
+            .await;
+    }
+
+    let public_url = format!("https://lh3.googleusercontent.com/d/{}", file_id);
+    Ok((file_id, public_url))
+}
+
 fn encode_small_file_base64(path: Option<&str>) -> Option<String> {
     let p = path?;
     let bytes = fs::read(p).ok()?;
@@ -1778,6 +1865,11 @@ fn build_cloud_profile_doc(
             gdrive_preload_count: Some(settings.gdrive.preload_count.min(10)),
             connect_token: (!settings.connect.token.trim().is_empty())
                 .then(|| settings.connect.token.trim().to_string()),
+            discord: {
+                let mut d = settings.discord.clone();
+                d.custom_banner_local_path = None;
+                Some(d)
+            },
             gemini: Some(settings.gemini.clone()),
             spotify_canvas: Some(settings.spotify_canvas.clone()),
             lastfm: Some(settings.lastfm.clone()),

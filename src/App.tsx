@@ -192,6 +192,25 @@ const DEFAULT_SETTINGS: AppSettings = {
     lanPort: 17892,
     connectFileId: null,
   },
+  discord: {
+    enabled: true,
+    clientId: "",
+    bannerMode: "album-art-or-banner",
+    customBannerUrl: "",
+    customBannerLocalPath: null,
+    customBannerFileId: null,
+    customBannerText: "",
+    smallImageUrl: "",
+    smallImageText: "",
+    showTimestamps: true,
+    showAudioSpec: true,
+    showPaused: false,
+    showRemoteDevices: true,
+    button1Label: "",
+    button1Url: "",
+    button2Label: "Symphotific",
+    button2Url: "https://github.com/fewergvg/Symphotific",
+  },
 };
 
 function driveItemToVirtualTrack(item: GDriveItem): Track {
@@ -902,7 +921,7 @@ export default function App() {
     }
   }, [queue, queueIdx, shuffle, repeatMode, syncGaplessNext]);
 
-  // Keep Symphotific Connect metadata snapshot in sync
+  // Keep Symphotific Connect & Discord Rich Presence metadata in sync
   useEffect(() => {
     invoke("connect_update_local_snapshot", {
       meta: {
@@ -917,6 +936,19 @@ export default function App() {
         repeatMode,
       },
     }).catch(() => {});
+
+    invoke("discord_update_track_meta", {
+      meta: {
+        title: currentTrack?.title ?? "",
+        artist: currentTrack?.artist ?? "",
+        album: currentTrack?.album ?? "",
+        format: currentTrack?.format ?? "",
+        sampleRate: currentTrack?.sampleRate ?? null,
+        bitDepth: currentTrack?.bitDepth ?? null,
+        spotifyArtUrl: trackVisual?.albumArtUrl ?? null,
+        spotifyTrackUrl: trackVisual?.spotifyUrl ?? null,
+      },
+    }).catch(() => {});
   }, [
     currentTrack?.path,
     currentTrack?.title,
@@ -925,6 +957,8 @@ export default function App() {
     currentTrack?.format,
     currentTrack?.sampleRate,
     currentTrack?.bitDepth,
+    trackVisual?.albumArtUrl,
+    trackVisual?.spotifyUrl,
     shuffle,
     repeatMode,
   ]);
@@ -2104,6 +2138,8 @@ export default function App() {
             gdriveStatus={gdriveStatus}
             syncingDrive={syncingDriveLog}
             connectState={connectState}
+            currentTrack={currentTrack}
+            trackVisual={trackVisual}
             updateInfo={updateInfo}
             checkingUpdates={checkingUpdates}
             installingUpdate={installingUpdate}

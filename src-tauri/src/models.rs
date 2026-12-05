@@ -642,6 +642,8 @@ pub struct AppSettings {
     pub spotify_canvas: SpotifyCanvasSettings,
     #[serde(default)]
     pub connect: ConnectSettings,
+    #[serde(default)]
+    pub discord: DiscordRpcSettings,
 }
 
 impl Default for AppSettings {
@@ -678,8 +680,96 @@ impl Default for AppSettings {
             home_layout: HomeLayoutSettings::default(),
             spotify_canvas: SpotifyCanvasSettings::default(),
             connect: ConnectSettings::default(),
+            discord: DiscordRpcSettings::default(),
         }
     }
+}
+
+fn default_discord_banner_mode() -> String {
+    "album-art-or-banner".to_string()
+}
+
+fn default_discord_btn2_label() -> String {
+    "Symphotific".to_string()
+}
+
+fn default_discord_btn2_url() -> String {
+    "https://github.com/fewergvg/Symphotific".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscordRpcSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub client_id: String,
+    #[serde(default = "default_discord_banner_mode")]
+    pub banner_mode: String,
+    pub custom_banner_url: String,
+    pub custom_banner_local_path: Option<String>,
+    pub custom_banner_file_id: Option<String>,
+    pub custom_banner_text: String,
+    pub small_image_url: String,
+    pub small_image_text: String,
+    #[serde(default = "default_true")]
+    pub show_timestamps: bool,
+    #[serde(default = "default_true")]
+    pub show_audio_spec: bool,
+    pub show_paused: bool,
+    #[serde(default = "default_true")]
+    pub show_remote_devices: bool,
+    pub button1_label: String,
+    pub button1_url: String,
+    #[serde(default = "default_discord_btn2_label")]
+    pub button2_label: String,
+    #[serde(default = "default_discord_btn2_url")]
+    pub button2_url: String,
+}
+
+impl Default for DiscordRpcSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            client_id: String::new(),
+            banner_mode: default_discord_banner_mode(),
+            custom_banner_url: String::new(),
+            custom_banner_local_path: None,
+            custom_banner_file_id: None,
+            custom_banner_text: String::new(),
+            small_image_url: String::new(),
+            small_image_text: String::new(),
+            show_timestamps: true,
+            show_audio_spec: true,
+            show_paused: false,
+            show_remote_devices: true,
+            button1_label: String::new(),
+            button1_url: String::new(),
+            button2_label: default_discord_btn2_label(),
+            button2_url: default_discord_btn2_url(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscordRpcStatus {
+    pub connected: bool,
+    pub socket_path: Option<String>,
+    pub active_summary: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscordTrackMetaUpdate {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub format: String,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub spotify_art_url: Option<String>,
+    pub spotify_track_url: Option<String>,
 }
 
 fn default_connect_port() -> u16 {

@@ -177,6 +177,7 @@ fun SymphotificApp(
     onPickCustomIcon: () -> Unit,
     onPickPlaylistCover: (Long) -> Unit,
     onPickTrackCanvas: (String) -> Unit,
+    onPickDiscordBanner: () -> Unit,
 ) {
     val settings by vm.settings.collectAsState()
     val tracks by vm.tracks.collectAsState()
@@ -486,6 +487,8 @@ fun SymphotificApp(
                     onUploadAppIcon = onPickCustomIcon,
                     onResetAppIcon = { vm.resetCustomIcon() },
                     onPinAppIcon = { vm.pinCustomIconToHomeScreen() },
+                    onPickDiscordBanner = onPickDiscordBanner,
+                    onClearDiscordBanner = { vm.clearDiscordBanner() },
                 )
             }
             }
@@ -2664,6 +2667,8 @@ private fun SettingsScreen(
     onUploadAppIcon: () -> Unit,
     onResetAppIcon: () -> Unit,
     onPinAppIcon: () -> Unit,
+    onPickDiscordBanner: () -> Unit,
+    onClearDiscordBanner: () -> Unit,
 ) {
     var apiKeyInput by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
     var spotifyIdInput by remember(settings.spotifyClientId) { mutableStateOf(settings.spotifyClientId) }
@@ -2762,6 +2767,123 @@ private fun SettingsScreen(
                     Spacer(Modifier.width(8.dp))
                     Text("Connected Devices ($connectDeviceCount)")
                 }
+            }
+        }
+
+        // Discord Rich Presence & Custom Banner
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Discord Rich Presence & Custom Banner", fontWeight = FontWeight.Bold)
+                Text(
+                    "Shows live status & custom banner in Discord on desktop (including phone playback when linked via Symphotific Connect).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val localBannerBmp = remember(settings.discordCustomBannerLocalPath) {
+                    settings.discordCustomBannerLocalPath?.let { p ->
+                        runCatching { BitmapFactory.decodeFile(p)?.asImageBitmap() }.getOrNull()
+                    }
+                }
+                if (localBannerBmp != null) {
+                    Image(
+                        bitmap = localBannerBmp,
+                        contentDescription = "Custom Discord Banner Preview",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(110.dp)
+                            .clip(RoundedCornerShape(12.dp)),
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Enable Discord Rich Presence", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = settings.discordEnabled,
+                        onCheckedChange = { onUpdateSettings(settings.copy(discordEnabled = it)) },
+                    )
+                }
+                OutlinedTextField(
+                    value = settings.discordClientId,
+                    onValueChange = { onUpdateSettings(settings.copy(discordClientId = it.trim())) },
+                    label = { Text("Discord Application ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val modes = listOf(
+                        "album-art-or-banner" to "Art + Banner",
+                        "custom-banner" to "Always Banner",
+                        "custom-banner-with-art-badge" to "Banner + Badge",
+                    )
+                    items(modes) { (id, label) ->
+                        FilterChip(
+                            selected = settings.discordBannerMode == id,
+                            onClick = { onUpdateSettings(settings.copy(discordBannerMode = id)) },
+                            label = { Text(label, fontSize = 12.sp) },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = settings.discordCustomBannerUrl,
+                    onValueChange = { onUpdateSettings(settings.copy(discordCustomBannerUrl = it.trim())) },
+                    label = { Text("Custom Banner Image / GIF URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onPickDiscordBanner, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.Image, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Upload Banner")
+                    }
+                    if (settings.discordCustomBannerUrl.isNotBlank() || settings.discordCustomBannerLocalPath != null) {
+                        OutlinedButton(onClick = onClearDiscordBanner) {
+                            Text("Clear")
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = settings.discordCustomBannerText,
+                    onValueChange = { onUpdateSettings(settings.copy(discordCustomBannerText = it)) },
+                    label = { Text("Banner Hover Text (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Relay Phone Playback to PC Discord", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = settings.discordShowRemoteDevices,
+                        onCheckedChange = { onUpdateSettings(settings.copy(discordShowRemoteDevices = it)) },
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Show Live Timestamps", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = settings.discordShowTimestamps,
+                        onCheckedChange = { onUpdateSettings(settings.copy(discordShowTimestamps = it)) },
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Show Audio Spec (FLAC / kHz)", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = settings.discordShowAudioSpec,
+                        onCheckedChange = { onUpdateSettings(settings.copy(discordShowAudioSpec = it)) },
+                    )
+                }
+                OutlinedTextField(
+                    value = settings.discordButton1Label,
+                    onValueChange = { onUpdateSettings(settings.copy(discordButton1Label = it)) },
+                    label = { Text("Button 1 Label (blank = Spotify)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = settings.discordButton1Url,
+                    onValueChange = { onUpdateSettings(settings.copy(discordButton1Url = it.trim())) },
+                    label = { Text("Button 1 URL (https://...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 

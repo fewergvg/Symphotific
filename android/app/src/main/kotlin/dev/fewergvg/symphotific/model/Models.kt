@@ -211,6 +211,23 @@ data class AppSettings(
     val connectDeviceId: String = "",
     val connectDeviceName: String = "",
     val connectToken: String = "",
+    val discordEnabled: Boolean = true,
+    val discordClientId: String = "",
+    val discordBannerMode: String = "album-art-or-banner",
+    val discordCustomBannerUrl: String = "",
+    val discordCustomBannerLocalPath: String? = null,
+    val discordCustomBannerFileId: String? = null,
+    val discordCustomBannerText: String = "",
+    val discordSmallImageUrl: String = "",
+    val discordSmallImageText: String = "",
+    val discordShowTimestamps: Boolean = true,
+    val discordShowAudioSpec: Boolean = true,
+    val discordShowPaused: Boolean = false,
+    val discordShowRemoteDevices: Boolean = true,
+    val discordButton1Label: String = "",
+    val discordButton1Url: String = "",
+    val discordButton2Label: String = "Symphotific",
+    val discordButton2Url: String = "https://github.com/fewergvg/Symphotific",
 )
 
 data class ConnectedDeviceStatus(

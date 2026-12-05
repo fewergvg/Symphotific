@@ -1,5 +1,6 @@
 mod audio;
 mod connect;
+mod discord;
 mod gdrive;
 mod gemini;
 mod lastfm;
@@ -12,11 +13,11 @@ mod updater;
 
 use audio::AudioEngine;
 use models::{
-    AppSettings, AudioDevice, ConnectStatePayload, DevicePlaybackSnapshot, EqualizerSettings,
-    GDriveBackupResult, GDriveCredentials, GDriveItem, GDriveProfileSyncResult,
-    GDriveRestoreResult, GDriveStatus, GDriveSyncResult, LastFmAuthToken, LastFmStatus,
-    ListeningLogEntry, LocalTrackMetaUpdate, LyricsPayload, PipeWireStatus, PlaybackState,
-    Playlist, SpotifyTrackVisual, Track, TrackTechnicalInfo, UpdateInfo,
+    AppSettings, AudioDevice, ConnectStatePayload, DevicePlaybackSnapshot, DiscordRpcStatus,
+    DiscordTrackMetaUpdate, EqualizerSettings, GDriveBackupResult, GDriveCredentials, GDriveItem,
+    GDriveProfileSyncResult, GDriveRestoreResult, GDriveStatus, GDriveSyncResult, LastFmAuthToken,
+    LastFmStatus, ListeningLogEntry, LocalTrackMetaUpdate, LyricsPayload, PipeWireStatus,
+    PlaybackState, Playlist, SpotifyTrackVisual, Track, TrackTechnicalInfo, UpdateInfo,
 };
 use mpris::MprisHandle;
 use std::process::Command;
@@ -27,6 +28,7 @@ struct AppState {
     audio: Arc<AudioEngine>,
     mpris: MprisHandle,
     connect: Arc<connect::ConnectHandle>,
+    discord: Arc<discord::DiscordRpcHandle>,
 }
 
 #[tauri::command]
@@ -48,6 +50,7 @@ fn save_settings(settings: AppSettings, state: State<AppState>) -> Result<AppSet
         refreshed.gapless,
         refreshed.eq.clone(),
     );
+    state.discord.trigger_refresh();
     Ok(refreshed)
 }
 
@@ -933,6 +936,119 @@ async fn connect_probe_lan_device(
     state.connect.probe_manual_lan_device(&host_port, &token).await
 }
 
+// ---------- Discord Rich Presence & Custom Banner ----------
+
+#[tauri::command]
+fn discord_get_status(state: State<AppState>) -> DiscordRpcStatus {
+    state.discord.get_status()
+}
+
+#[tauri::command]
+fn discord_update_track_meta(meta: DiscordTrackMetaUpdate, state: State<AppState>) {
+    state.discord.update_track_meta(meta);
+}
+
+#[tauri::command]
+async fn discord_test_connection(
+    client_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<DiscordRpcStatus, String> {
+    state.discord.test_connection(client_id).await
+}
+
+#[tauri::command]
+async fn pick_and_set_discord_banner(
+    state: State<'_, AppState>,
+) -> Result<Option<AppSettings>, String> {
+    let Some(source_str) = pick_local_file(
+        "Select Custom Discord Banner (PNG, JPG, WEBP, GIF)",
+        "Images & GIFs | *.png *.jpg *.jpeg *.webp *.gif *.PNG *.JPG *.JPEG *.WEBP *.GIF",
+        "*.png *.jpg *.jpeg *.webp *.gif|Image & GIF Files",
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let source_path = std::path::PathBuf::from(&source_str);
+    let bytes = std::fs::read(&source_path)
+        .map_err(|e| format!("Failed reading banner file: {}", e))?;
+    if bytes.is_empty() {
+        return Err("Selected image file is empty".to_string());
+    }
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err("Banner file exceeds 8 MB limit".to_string());
+    }
+
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .filter(|s| matches!(s.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .unwrap_or_else(|| "png".to_string());
+    let content_type = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    };
+
+    let dir = library::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.starts_with("discord-banner-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dest = dir.join(format!("discord-banner-{}.{}", ts, ext));
+    std::fs::write(&dest, &bytes)
+        .map_err(|e| format!("Failed saving local banner copy: {}", e))?;
+
+    let mut settings = library::load_app_settings();
+    let prev_file_id = settings.discord.custom_banner_file_id.clone();
+    settings.discord.custom_banner_local_path = Some(dest.to_string_lossy().to_string());
+
+    if gdrive::get_status().connected {
+        let upload_name = format!("symphotific-discord-banner-{}.{}", ts, ext);
+        let (fid, public_url) = gdrive::upload_public_banner_image(
+            &upload_name,
+            content_type,
+            &bytes,
+            prev_file_id.as_deref(),
+        )
+        .await?;
+        settings.discord.custom_banner_file_id = Some(fid);
+        settings.discord.custom_banner_url = public_url;
+    }
+
+    library::save_app_settings(&settings)?;
+    library::touch_profile_updated_at();
+    state.discord.trigger_refresh();
+    Ok(Some(settings))
+}
+
+#[tauri::command]
+fn clear_discord_banner(state: State<AppState>) -> Result<AppSettings, String> {
+    let mut settings = library::load_app_settings();
+    if let Some(ref p) = settings.discord.custom_banner_local_path {
+        let _ = std::fs::remove_file(p);
+    }
+    settings.discord.custom_banner_local_path = None;
+    settings.discord.custom_banner_file_id = None;
+    settings.discord.custom_banner_url.clear();
+    library::save_app_settings(&settings)?;
+    library::touch_profile_updated_at();
+    state.discord.trigger_refresh();
+    Ok(settings)
+}
+
 // ---------- App Updates ----------
 
 #[tauri::command]
@@ -974,12 +1090,15 @@ pub fn run() {
     audio.set_mpris(mpris.clone());
     let _ = connect::ensure_connect_identity();
     let connect = connect::ConnectHandle::new();
+    let discord = discord::DiscordRpcHandle::new();
 
     let audio_for_setup = audio.clone();
     let mpris_for_setup = mpris.clone();
     let connect_for_setup = connect.clone();
+    let discord_for_setup = discord.clone();
     let audio_for_exit = audio.clone();
     let mpris_for_exit = mpris.clone();
+    let discord_for_exit = discord.clone();
 
     let custom_icon_on_boot = settings.custom_app_icon.clone();
     let app = tauri::Builder::default()
@@ -987,6 +1106,7 @@ pub fn run() {
             audio: audio.clone(),
             mpris: mpris.clone(),
             connect: connect.clone(),
+            discord: discord.clone(),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1005,7 +1125,8 @@ pub fn run() {
             }
             audio_for_setup.spawn_observer(handle.clone());
             mpris_for_setup.start(audio_for_setup.clone(), handle.clone());
-            connect_for_setup.start(audio_for_setup, handle);
+            connect_for_setup.start(audio_for_setup.clone(), handle.clone());
+            discord_for_setup.start(audio_for_setup, connect_for_setup, handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1086,6 +1207,11 @@ pub fn run() {
             connect_refresh_devices,
             connect_send_command,
             connect_probe_lan_device,
+            discord_get_status,
+            discord_update_track_meta,
+            discord_test_connection,
+            pick_and_set_discord_banner,
+            clear_discord_banner,
             check_for_updates,
             install_app_update,
         ])
@@ -1094,6 +1220,7 @@ pub fn run() {
 
     app.run(move |app_handle, event| {
         if let RunEvent::Exit = event {
+            discord_for_exit.shutdown();
             mpris_for_exit.shutdown();
             audio_for_exit.shutdown();
             let _ = app_handle.state::<AppState>();

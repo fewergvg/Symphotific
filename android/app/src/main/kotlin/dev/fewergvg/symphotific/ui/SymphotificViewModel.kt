@@ -309,8 +309,8 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
                 @Suppress("DEPRECATION")
                 ctx.packageManager.getPackageInfo(ctx.packageName, 0)
             }
-            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.4"
-        }.getOrDefault("0.4.4")
+            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.5"
+        }.getOrDefault("0.4.5")
     }
 
     fun checkForUpdates(silent: Boolean = false) {
@@ -383,6 +383,74 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
             AppIconManager.clearCustomIcon(getApplication())
             updateSettings(_settings.value.copy(customIconPath = null))
             showToast("Restored default Symphotific icon")
+        }
+    }
+
+    fun setDiscordBannerFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val ctx = getApplication<Application>()
+                val mime = ctx.contentResolver.getType(uri)?.lowercase(Locale.ROOT).orEmpty()
+                val ext = when {
+                    mime.contains("gif") -> "gif"
+                    mime.contains("webp") -> "webp"
+                    mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
+                    else -> "png"
+                }
+                val contentType = when (ext) {
+                    "gif" -> "image/gif"
+                    "webp" -> "image/webp"
+                    "jpg" -> "image/jpeg"
+                    else -> "image/png"
+                }
+                val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("Could not read selected image")
+                require(bytes.isNotEmpty()) { "Selected banner file is empty" }
+                require(bytes.size <= 8 * 1024 * 1024) { "Banner file exceeds 8 MB limit" }
+
+                ctx.filesDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("discord_banner_")) f.delete()
+                }
+                val ts = System.currentTimeMillis() / 1000L
+                val localFile = File(ctx.filesDir, "discord_banner_$ts.$ext")
+                localFile.writeBytes(bytes)
+
+                var nextSettings = _settings.value.copy(discordCustomBannerLocalPath = localFile.absolutePath)
+                if (_driveStatus.value.connected) {
+                    val (fid, publicUrl) = driveClient.uploadPublicBannerImage(
+                        fileName = "symphotific-discord-banner-$ts.$ext",
+                        contentType = contentType,
+                        bytes = bytes,
+                        previousFileId = nextSettings.discordCustomBannerFileId,
+                    )
+                    nextSettings = nextSettings.copy(
+                        discordCustomBannerFileId = fid,
+                        discordCustomBannerUrl = publicUrl,
+                    )
+                    showToast("Discord banner uploaded & synced across devices!")
+                } else {
+                    showToast("Banner saved locally. Sign in with Google Drive to share it publicly with Discord.")
+                }
+                updateSettings(nextSettings)
+            }.onFailure { e ->
+                showToast("Discord banner error: ${e.message ?: e}")
+            }
+        }
+    }
+
+    fun clearDiscordBanner() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settings.value.discordCustomBannerLocalPath?.let { p ->
+                runCatching { File(p).delete() }
+            }
+            updateSettings(
+                _settings.value.copy(
+                    discordCustomBannerLocalPath = null,
+                    discordCustomBannerFileId = null,
+                    discordCustomBannerUrl = "",
+                )
+            )
+            showToast("Discord custom banner cleared")
         }
     }
 
