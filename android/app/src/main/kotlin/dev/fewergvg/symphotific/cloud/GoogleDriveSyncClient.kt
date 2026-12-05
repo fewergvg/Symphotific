@@ -924,6 +924,9 @@ class GoogleDriveSyncClient(
             put("gdriveAutoSyncLog", settings.gdriveAutoSyncLog)
             put("gdriveMaxCacheMb", settings.gdriveMaxCacheMb)
             put("gdrivePreloadCount", settings.gdrivePreloadCount.coerceIn(0, 10))
+            if (settings.connectToken.isNotBlank()) {
+                put("connectToken", settings.connectToken.trim())
+            }
             put("gemini", geminiObj)
             put("spotifyCanvas", spotifyObj)
             existingRemoteJson?.optJSONObject("settings")?.optJSONObject("lastfm")?.let {
@@ -957,6 +960,43 @@ class GoogleDriveSyncClient(
                 put("customAppIconPngBase64", customIconB64)
             }
         }
+    }
+
+    internal suspend fun readBackupTextFile(
+        fileName: String,
+        cachedFileId: String?,
+    ): Pair<String?, String?> = withContext(Dispatchers.IO) {
+        val token = ensureAccessToken()
+        val folderId = findOrCreateBackupFolder(token)
+        val fid = findExistingFileByNames(token, folderId, cachedFileId, listOf(fileName))
+            ?: return@withContext null to null
+        val dlReq = Request.Builder()
+            .url("$DRIVE_API_BASE/files/$fid?alt=media")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        http.newCall(dlReq).execute().use { resp ->
+            if (resp.code == 404) return@withContext null to null
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error(formatGoogleError(resp.code, body))
+            body to fid
+        }
+    }
+
+    internal suspend fun writeBackupTextFile(
+        fileName: String,
+        existingFileId: String?,
+        payloadJson: String,
+    ): String = withContext(Dispatchers.IO) {
+        val token = ensureAccessToken()
+        val folderId = findOrCreateBackupFolder(token)
+        uploadDriveJsonFile(
+            token = token,
+            folderId = folderId,
+            existingFileId = existingFileId,
+            fileName = fileName,
+            payloadJson = payloadJson,
+        )
     }
 
     private suspend fun findExistingFileByNames(
@@ -1205,7 +1245,7 @@ class GoogleDriveSyncClient(
     }
 
     companion object {
-        private const val USER_AGENT = "Symphotific-Android/0.4.3"
+        private const val USER_AGENT = "Symphotific-Android/0.4.4"
         private const val GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
         private const val DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
@@ -1305,6 +1345,11 @@ class GoogleDriveSyncClient(
                         next = next.copy(gdrivePreloadCount = pc)
                         changed = true
                     }
+                }
+                val rConnectTok = rs.optString("connectToken", "").trim()
+                if (rConnectTok.isNotEmpty() && (next.connectToken.isBlank() || (remoteNewer && next.connectToken != rConnectTok))) {
+                    next = next.copy(connectToken = rConnectTok)
+                    changed = true
                 }
                 rs.optJSONObject("homeLayout")?.let { rh ->
                     val currentHome = SettingsStore.decodeHomeLayout(next.homeLayoutJson)

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
   AppSettings,
+  ConnectStatePayload,
   GDriveStatus,
   LastFmAuthToken,
   LastFmStatus,
@@ -27,6 +28,7 @@ import {
   Keyboard,
   Languages,
   LogOut,
+  MonitorSmartphone,
   Moon,
   Palette,
   Radio,
@@ -36,6 +38,7 @@ import {
   Sun,
   Trash2,
   Type,
+  Wifi,
 } from "lucide-react";
 
 interface Props {
@@ -45,6 +48,7 @@ interface Props {
   scanProgress: ScanProgress | null;
   gdriveStatus: GDriveStatus | null;
   syncingDrive: boolean;
+  connectState?: ConnectStatePayload | null;
   updateInfo: UpdateInfo | null;
   checkingUpdates: boolean;
   installingUpdate: boolean;
@@ -55,6 +59,7 @@ interface Props {
   onGoogleSignedIn: (st: GDriveStatus) => Promise<void>;
   onGoogleSignOut: () => Promise<void>;
   onOpenDrive: () => void;
+  onOpenConnect?: () => void;
   onUpdateSettings: (next: AppSettings) => void;
   onRefreshSettings: () => Promise<void>;
   onUploadAppIcon: () => Promise<void>;
@@ -69,6 +74,7 @@ export function SettingsView({
   scanProgress,
   gdriveStatus,
   syncingDrive,
+  connectState,
   updateInfo,
   checkingUpdates,
   installingUpdate,
@@ -79,6 +85,7 @@ export function SettingsView({
   onGoogleSignedIn,
   onGoogleSignOut,
   onOpenDrive,
+  onOpenConnect,
   onUpdateSettings,
   onRefreshSettings,
   onUploadAppIcon,
@@ -1213,6 +1220,83 @@ export function SettingsView({
         </div>
       </div>
 
+      {/* Symphotific Connect (All-Device Control) */}
+      <div className="card">
+        <div className="card-heading" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Wifi size={18} color="var(--accent)" />
+            <span>Symphotific Connect (All-Device Control)</span>
+            <span className={`badge ${(settings.connect?.enabled ?? true) ? "lossless" : ""}`}>
+              {(settings.connect?.enabled ?? true)
+                ? `${connectState?.devices?.length ?? 0} Remote Device${(connectState?.devices?.length ?? 0) === 1 ? "" : "s"}`
+                : "Disabled"}
+            </span>
+          </div>
+          {onOpenConnect && (
+            <button className="pill-btn sm primary" onClick={() => onOpenConnect()}>
+              <MonitorSmartphone size={14} />
+              Open Connected Devices
+            </button>
+          )}
+        </div>
+
+        <div className="setting-row" style={{ marginTop: 12 }}>
+          <div style={{ flex: 1 }}>
+            <div className="setting-title">Enable Remote Status &amp; Playback Control</div>
+            <div className="setting-desc">
+              Links playback status and remote controls across your Linux desktop and Android phone via direct Wi-Fi + Google Drive Cloud Relay.
+              {connectState?.lanUrls?.length ? ` LAN: ${connectState.lanUrls.join(", ")}` : ""}
+            </div>
+          </div>
+          <button
+            className={`m3-switch ${(settings.connect?.enabled ?? true) ? "on" : ""}`}
+            onClick={() =>
+              onUpdateSettings({
+                ...settings,
+                connect: {
+                  enabled: !(settings.connect?.enabled ?? true),
+                  deviceId: settings.connect?.deviceId || "",
+                  deviceName: settings.connect?.deviceName || "",
+                  token: settings.connect?.token || "",
+                  lanPort: settings.connect?.lanPort ?? 17892,
+                  connectFileId: settings.connect?.connectFileId ?? null,
+                },
+              })
+            }
+          >
+            <span className="m3-switch-thumb" />
+          </button>
+        </div>
+
+        <div className="divider" />
+
+        <div className="setting-row">
+          <div style={{ flex: 1 }}>
+            <div className="setting-title">Device Name</div>
+            <div className="setting-desc">Shown on your phone and other Symphotific devices.</div>
+          </div>
+          <input
+            className="lastfm-input"
+            style={{ width: 220 }}
+            value={settings.connect?.deviceName || ""}
+            placeholder="Linux Desktop"
+            onChange={(e) =>
+              onUpdateSettings({
+                ...settings,
+                connect: {
+                  enabled: settings.connect?.enabled ?? true,
+                  deviceId: settings.connect?.deviceId || "",
+                  deviceName: e.target.value,
+                  token: settings.connect?.token || "",
+                  lanPort: settings.connect?.lanPort ?? 17892,
+                  connectFileId: settings.connect?.connectFileId ?? null,
+                },
+              })
+            }
+          />
+        </div>
+      </div>
+
       {/* Last.fm Scrobbling */}
       <div className="card">
         <div className="card-heading" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
@@ -1510,7 +1594,7 @@ export function SettingsView({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Info size={18} color="var(--accent)" />
             <span>About &amp; Updates — Symphotific</span>
-            <span className="badge accent">v0.4.3</span>
+            <span className="badge accent">v0.4.4</span>
             {updateInfo && (
               <span className={`badge ${updateInfo.updateAvailable ? "hires" : "lossless"}`}>
                 {updateInfo.updateAvailable

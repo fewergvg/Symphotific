@@ -2,12 +2,14 @@ package dev.fewergvg.symphotific.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import dev.fewergvg.symphotific.model.AppSettings
 import dev.fewergvg.symphotific.model.HomeLayoutConfig
 import dev.fewergvg.symphotific.model.HomeSectionConfig
 import dev.fewergvg.symphotific.model.ThemeMode
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.SecureRandom
 
 data class StoredGoogleTokens(
     val clientId: String,
@@ -32,6 +34,32 @@ class SettingsStore(context: Context) {
     fun loadSettings(): AppSettings {
         val themeName = prefs.getString("theme", ThemeMode.DARK.name) ?: ThemeMode.DARK.name
         val theme = runCatching { ThemeMode.valueOf(themeName) }.getOrDefault(ThemeMode.DARK)
+
+        var connectDevId = prefs.getString("connect_device_id", "")?.trim().orEmpty()
+        var connectDevName = prefs.getString("connect_device_name", "")?.trim().orEmpty()
+        var connectTok = prefs.getString("connect_token", "")?.trim().orEmpty()
+        var initChanged = false
+        if (connectDevId.isEmpty()) {
+            connectDevId = "and-${randomHex(8)}"
+            initChanged = true
+        }
+        if (connectDevName.isEmpty()) {
+            val model = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Phone"
+            connectDevName = "$model (Android)"
+            initChanged = true
+        }
+        if (connectTok.isEmpty()) {
+            connectTok = randomHex(16)
+            initChanged = true
+        }
+        if (initChanged) {
+            prefs.edit()
+                .putString("connect_device_id", connectDevId)
+                .putString("connect_device_name", connectDevName)
+                .putString("connect_token", connectTok)
+                .apply()
+        }
+
         return AppSettings(
             theme = theme,
             usbBitPerfect = prefs.getBoolean("usb_bit_perfect", true),
@@ -56,7 +84,25 @@ class SettingsStore(context: Context) {
             canvasStyle = prefs.getString("canvas_style", "aurora") ?: "aurora",
             canvasShowVisualizer = prefs.getBoolean("canvas_show_visualizer", true),
             canvasPreferSpotifyArt = prefs.getBoolean("canvas_prefer_spotify_art", true),
+            connectEnabled = prefs.getBoolean("connect_enabled", true),
+            connectDeviceId = connectDevId,
+            connectDeviceName = connectDevName,
+            connectToken = connectTok,
         )
+    }
+
+    fun getConnectFileId(): String? = prefs.getString("connect_file_id", null)
+
+    fun setConnectFileId(fid: String?) {
+        prefs.edit().apply {
+            if (fid.isNullOrBlank()) remove("connect_file_id") else putString("connect_file_id", fid)
+        }.apply()
+    }
+
+    private fun randomHex(byteCount: Int): String {
+        val bytes = ByteArray(byteCount)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 
     fun saveSettings(s: AppSettings) {
@@ -83,6 +129,12 @@ class SettingsStore(context: Context) {
             .putString("canvas_style", s.canvasStyle)
             .putBoolean("canvas_show_visualizer", s.canvasShowVisualizer)
             .putBoolean("canvas_prefer_spotify_art", s.canvasPreferSpotifyArt)
+            .putBoolean("connect_enabled", s.connectEnabled)
+            .apply {
+                if (s.connectDeviceId.isNotBlank()) putString("connect_device_id", s.connectDeviceId)
+                if (s.connectDeviceName.isNotBlank()) putString("connect_device_name", s.connectDeviceName)
+                if (s.connectToken.isNotBlank()) putString("connect_token", s.connectToken)
+            }
             .apply {
                 if (s.customIconPath == null) remove("custom_icon_path")
                 else putString("custom_icon_path", s.customIconPath)

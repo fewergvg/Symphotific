@@ -207,6 +207,42 @@ data class AppSettings(
     val canvasStyle: String = "aurora",
     val canvasShowVisualizer: Boolean = true,
     val canvasPreferSpotifyArt: Boolean = true,
+    val connectEnabled: Boolean = true,
+    val connectDeviceId: String = "",
+    val connectDeviceName: String = "",
+    val connectToken: String = "",
+)
+
+data class ConnectedDeviceStatus(
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String = "linux",
+    val lanUrls: List<String> = emptyList(),
+    val playing: Boolean = false,
+    val paused: Boolean = false,
+    val trackTitle: String = "",
+    val trackArtist: String = "",
+    val trackAlbum: String = "",
+    val trackPath: String? = null,
+    val format: String = "",
+    val sampleRate: Int? = null,
+    val bitDepth: Int? = null,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val volume: Double = 100.0,
+    val muted: Boolean = false,
+    val shuffle: Boolean = false,
+    val repeatMode: String = "off",
+    val updatedAtMs: Long = 0L,
+)
+
+data class ConnectCommand(
+    val id: String,
+    val fromDeviceId: String,
+    val targetDeviceId: String,
+    val action: String,
+    val value: Double? = null,
+    val createdAtMs: Long = 0L,
 )
 
 val GEMINI_MODELS = listOf(

@@ -157,6 +157,14 @@ class PlayerController(
         if (c.isPlaying) c.pause() else c.play()
     }
 
+    fun play() {
+        controller?.play()
+    }
+
+    fun pause() {
+        controller?.pause()
+    }
+
     fun seekTo(ms: Long) {
         controller?.seekTo(ms.coerceAtLeast(0L))
         _state.value = _state.value.copy(positionMs = ms.coerceAtLeast(0L))

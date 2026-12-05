@@ -375,6 +375,46 @@ export interface SpotifyTrackVisual {
   customCanvasType: "video" | "image" | null;
 }
 
+export interface ConnectSettings {
+  enabled: boolean;
+  deviceId: string;
+  deviceName: string;
+  token: string;
+  lanPort: number;
+  connectFileId?: string | null;
+}
+
+export interface DevicePlaybackSnapshot {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  lanUrls: string[];
+  playing: boolean;
+  paused: boolean;
+  trackTitle: string;
+  trackArtist: string;
+  trackAlbum: string;
+  trackPath?: string | null;
+  format: string;
+  sampleRate?: number | null;
+  bitDepth?: number | null;
+  positionMs: number;
+  durationMs: number;
+  volume: number;
+  muted: boolean;
+  shuffle: boolean;
+  repeatMode: string;
+  updatedAtMs: number;
+}
+
+export interface ConnectStatePayload {
+  localDevice: DevicePlaybackSnapshot;
+  devices: DevicePlaybackSnapshot[];
+  lanUrls: string[];
+  token: string;
+  enabled: boolean;
+}
+
 export interface AppSettings {
   musicDirs: string[];
   theme: ThemeMode;
@@ -398,6 +438,7 @@ export interface AppSettings {
   autoCheckUpdates: boolean;
   homeLayout: HomeLayoutSettings;
   spotifyCanvas: SpotifyCanvasSettings;
+  connect?: ConnectSettings;
 }
 
 export interface ListeningLogEntry {

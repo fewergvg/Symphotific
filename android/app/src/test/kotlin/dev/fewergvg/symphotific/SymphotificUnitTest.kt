@@ -409,4 +409,95 @@ class SymphotificUnitTest {
         assertTrue(changed)
         assertEquals(10, merged.gdrivePreloadCount)
     }
+
+    @Test
+    fun merges_connect_devices_commands_and_connect_token() {
+        val now = 2_000_000_000L
+        val local = dev.fewergvg.symphotific.model.ConnectedDeviceStatus(
+            deviceId = "and-1",
+            deviceName = "Pixel 10",
+            platform = "android",
+            playing = false,
+            updatedAtMs = now,
+        )
+        val raw = """
+            {
+              "version": 1,
+              "updatedAtMs": ${now - 2000},
+              "devices": [
+                {
+                  "deviceId": "lin-1",
+                  "deviceName": "Arch Desktop",
+                  "platform": "linux",
+                  "lanUrls": ["http://192.168.1.5:17892"],
+                  "playing": true,
+                  "trackTitle": "Nujabes - Luv(sic)",
+                  "trackArtist": "Nujabes",
+                  "positionMs": 42000,
+                  "durationMs": 260000,
+                  "volume": 80.0,
+                  "updatedAtMs": ${now - 1000}
+                },
+                {
+                  "deviceId": "stale-9",
+                  "deviceName": "Stale",
+                  "platform": "linux",
+                  "updatedAtMs": ${now - 3_600_000}
+                }
+              ],
+              "commands": [
+                {
+                  "id": "cmd-for-me",
+                  "fromDeviceId": "lin-1",
+                  "targetDeviceId": "and-1",
+                  "action": "toggle_pause",
+                  "createdAtMs": ${now - 500}
+                },
+                {
+                  "id": "cmd-expired",
+                  "fromDeviceId": "lin-1",
+                  "targetDeviceId": "and-1",
+                  "action": "next",
+                  "createdAtMs": ${now - 90_000}
+                }
+              ]
+            }
+        """.trimIndent()
+        val outgoing = listOf(
+            dev.fewergvg.symphotific.model.ConnectCommand(
+                id = "cmd-to-pc",
+                fromDeviceId = "and-1",
+                targetDeviceId = "lin-1",
+                action = "volume",
+                value = 65.0,
+                createdAtMs = now,
+            )
+        )
+        val (doc, pendingForLocal, remotes) =
+            dev.fewergvg.symphotific.cloud.SymphotificConnectClient.mergeConnectDocument(
+                rawJson = raw,
+                localSnapshot = local,
+                executedIds = emptySet(),
+                newOutgoingCommands = outgoing,
+                nowMs = now,
+            )
+
+        assertEquals(1, pendingForLocal.size)
+        assertEquals("cmd-for-me", pendingForLocal[0].id)
+        assertEquals(1, remotes.size)
+        assertEquals("lin-1", remotes[0].deviceId)
+        assertEquals("http://192.168.1.5:17892", remotes[0].lanUrls.first())
+        assertEquals(2, doc.getJSONArray("devices").length())
+        assertEquals(1, doc.getJSONArray("commands").length())
+        assertEquals("cmd-to-pc", doc.getJSONArray("commands").getJSONObject(0).getString("id"))
+
+        val profileJson = org.json.JSONObject("""{"updatedAt": 1796500000, "settings": {"connectToken": "tok_shared_123"}}""")
+        val (mergedSettings, changed) = GoogleDriveSyncClient.mergeRemoteProfileIntoSettings(
+            dev.fewergvg.symphotific.model.AppSettings(connectToken = ""),
+            0L,
+            profileJson,
+        )
+        assertTrue(changed)
+        assertEquals("tok_shared_123", mergedSettings.connectToken)
+    }
 }

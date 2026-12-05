@@ -640,6 +640,8 @@ pub struct AppSettings {
     pub home_layout: HomeLayoutSettings,
     #[serde(default)]
     pub spotify_canvas: SpotifyCanvasSettings,
+    #[serde(default)]
+    pub connect: ConnectSettings,
 }
 
 impl Default for AppSettings {
@@ -675,6 +677,97 @@ impl Default for AppSettings {
             auto_check_updates: true,
             home_layout: HomeLayoutSettings::default(),
             spotify_canvas: SpotifyCanvasSettings::default(),
+            connect: ConnectSettings::default(),
         }
     }
+}
+
+fn default_connect_port() -> u16 {
+    17892
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConnectSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub device_id: String,
+    pub device_name: String,
+    pub token: String,
+    #[serde(default = "default_connect_port")]
+    pub lan_port: u16,
+    pub connect_file_id: Option<String>,
+}
+
+impl Default for ConnectSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            device_id: String::new(),
+            device_name: String::new(),
+            token: String::new(),
+            lan_port: default_connect_port(),
+            connect_file_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DevicePlaybackSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub lan_urls: Vec<String>,
+    pub playing: bool,
+    pub paused: bool,
+    pub track_title: String,
+    pub track_artist: String,
+    pub track_album: String,
+    pub track_path: Option<String>,
+    pub format: String,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub volume: f64,
+    pub muted: bool,
+    pub shuffle: bool,
+    pub repeat_mode: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConnectCommand {
+    pub id: String,
+    pub from_device_id: String,
+    pub target_device_id: String,
+    pub action: String,
+    pub value: Option<f64>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectStatePayload {
+    pub local_device: DevicePlaybackSnapshot,
+    pub devices: Vec<DevicePlaybackSnapshot>,
+    pub lan_urls: Vec<String>,
+    pub token: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalTrackMetaUpdate {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub path: Option<String>,
+    pub format: String,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub shuffle: bool,
+    pub repeat_mode: String,
 }

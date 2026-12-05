@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+pub(crate) const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
 const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const BACKUP_FOLDER_NAME: &str = "Symphotific Backups";
@@ -112,7 +112,7 @@ fn pct_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
     if let Ok(mut f) = File::open("/dev/urandom") {
         if f.read_exact(&mut buf).is_ok() {
@@ -319,9 +319,9 @@ fn prune_cache_if_needed(max_cache_mb: u64, keep_path: &Path) {
     }
 }
 
-fn drive_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+pub(crate) fn drive_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.3")
+        .user_agent("Symphotific/0.4.4")
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| e.to_string())
@@ -622,7 +622,7 @@ pub async fn connect_oauth(client_id: &str, client_secret: &str) -> Result<GDriv
     Ok(get_status())
 }
 
-async fn ensure_access_token() -> Result<String, String> {
+pub(crate) async fn ensure_access_token() -> Result<String, String> {
     let settings = library::load_app_settings();
     let g = settings.gdrive.clone();
     let now = unix_now();
@@ -1069,7 +1069,7 @@ async fn search_folder_by_name(
     Ok(None)
 }
 
-async fn find_or_create_backup_folder(client: &reqwest::Client, token: &str) -> Result<String, String> {
+pub(crate) async fn find_or_create_backup_folder(client: &reqwest::Client, token: &str) -> Result<String, String> {
     let settings = library::load_app_settings();
     if let Some(fid) = settings.gdrive.backup_folder_id.as_deref().filter(|s| !s.is_empty()) {
         if let Ok(check) = client
@@ -1118,7 +1118,7 @@ async fn find_or_create_backup_folder(client: &reqwest::Client, token: &str) -> 
         .ok_or_else(|| "Drive did not return created folder ID".to_string())
 }
 
-async fn search_file_by_name(
+pub(crate) async fn search_file_by_name(
     client: &reqwest::Client,
     token: &str,
     file_name: &str,
@@ -1437,6 +1437,7 @@ pub struct CloudProfileSettings {
     pub gdrive_auto_sync_log: Option<bool>,
     pub gdrive_max_cache_mb: Option<u64>,
     pub gdrive_preload_count: Option<u8>,
+    pub connect_token: Option<String>,
     pub gemini: Option<GeminiLyricsSettings>,
     pub spotify_canvas: Option<SpotifyCanvasSettings>,
     pub lastfm: Option<LastFmSettings>,
@@ -1610,6 +1611,11 @@ pub fn merge_cloud_profile_settings(
                 changed = true;
             }
         }
+        if let Some(ref ct) = remote.settings.connect_token {
+            if fill_str_if_blank(&mut next.connect.token, ct, remote_newer) {
+                changed = true;
+            }
+        }
         if let Some(ref rh) = remote.settings.home_layout {
             if !rh.sections.is_empty() {
                 let mut merged_sections = Vec::new();
@@ -1665,7 +1671,7 @@ async fn find_existing_profile_file_id(
     search_file_by_name(client, token, PROFILE_SYNC_FILE_NAME, None).await
 }
 
-async fn upload_drive_json_file(
+pub(crate) async fn upload_drive_json_file(
     client: &reqwest::Client,
     token: &str,
     folder_id: &str,
@@ -1770,6 +1776,8 @@ fn build_cloud_profile_doc(
             gdrive_auto_sync_log: Some(settings.gdrive.auto_backup_log),
             gdrive_max_cache_mb: Some(settings.gdrive.max_cache_mb),
             gdrive_preload_count: Some(settings.gdrive.preload_count.min(10)),
+            connect_token: (!settings.connect.token.trim().is_empty())
+                .then(|| settings.connect.token.trim().to_string()),
             gemini: Some(settings.gemini.clone()),
             spotify_canvas: Some(settings.spotify_canvas.clone()),
             lastfm: Some(settings.lastfm.clone()),

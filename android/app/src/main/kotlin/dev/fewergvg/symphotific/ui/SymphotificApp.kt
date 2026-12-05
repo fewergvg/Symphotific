@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
@@ -73,6 +74,8 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -105,6 +108,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -135,6 +139,7 @@ import dev.fewergvg.symphotific.cloud.UpdateDownloadProgress
 import dev.fewergvg.symphotific.cloud.UpdateInfo
 import dev.fewergvg.symphotific.data.SymphotificDatabase
 import dev.fewergvg.symphotific.model.AppSettings
+import dev.fewergvg.symphotific.model.ConnectedDeviceStatus
 import dev.fewergvg.symphotific.model.DriveItem
 import dev.fewergvg.symphotific.model.DriveStatus
 import dev.fewergvg.symphotific.model.GEMINI_MODELS
@@ -198,10 +203,18 @@ fun SymphotificApp(
     val checkingUpdates by vm.checkingUpdates.collectAsState()
     val updatingApp by vm.updatingApp.collectAsState()
     val updateProgress by vm.updateProgress.collectAsState()
+    val connectDevices by vm.connectDevices.collectAsState()
+    val selectedRemoteDeviceId by vm.selectedRemoteDeviceId.collectAsState()
+    val connectTransport by vm.connectTransport.collectAsState()
+    val connectRefreshing by vm.connectRefreshing.collectAsState()
 
     var currentTab by remember { mutableStateOf(SymphoTab.HOME) }
     var openPlaylistInLibraryId by remember { mutableStateOf<Long?>(null) }
     var updateBannerDismissed by remember { mutableStateOf(false) }
+    var showConnectDialog by remember { mutableStateOf(false) }
+    val selectedRemoteDevice = remember(connectDevices, selectedRemoteDeviceId) {
+        connectDevices.firstOrNull { it.deviceId == selectedRemoteDeviceId }
+    }
     val snackbarHostState = remember { SnackbarHostState() }
     val customIconBitmap: ImageBitmap? = remember(settings.customIconPath) {
         settings.customIconPath?.let { p ->
@@ -218,7 +231,27 @@ fun SymphotificApp(
         bottomBar = {
             Column {
                 val track = playback.currentTrack
-                if (track != null && currentTab != SymphoTab.PLAYER) {
+                val activeRemote = selectedRemoteDevice
+                    ?: if (track == null) connectDevices.firstOrNull { it.playing || it.trackTitle.isNotBlank() } else null
+                if (activeRemote != null && currentTab != SymphoTab.PLAYER && (selectedRemoteDevice != null || track == null)) {
+                    MiniRemoteBar(
+                        remote = activeRemote,
+                        onOpen = {
+                            if (selectedRemoteDevice == null) {
+                                vm.selectRemoteDevice(activeRemote.deviceId)
+                            }
+                            currentTab = SymphoTab.PLAYER
+                        },
+                        onTogglePause = {
+                            if (selectedRemoteDevice == null) vm.selectRemoteDevice(activeRemote.deviceId)
+                            vm.sendRemoteCommand("toggle_pause")
+                        },
+                        onNext = {
+                            if (selectedRemoteDevice == null) vm.selectRemoteDevice(activeRemote.deviceId)
+                            vm.sendRemoteCommand("next")
+                        },
+                    )
+                } else if (track != null && currentTab != SymphoTab.PLAYER) {
                     MiniPlayerBar(
                         track = track,
                         playback = playback,
@@ -360,6 +393,15 @@ fun SymphotificApp(
                     aiLyricsLoading = aiLyricsLoading,
                     settings = settings,
                     canvasVisual = currentCanvasVisual,
+                    connectDevices = connectDevices,
+                    selectedRemoteDevice = selectedRemoteDevice,
+                    connectTransport = connectTransport,
+                    onSelectRemoteDevice = { vm.selectRemoteDevice(it) },
+                    onOpenDevicesDialog = {
+                        showConnectDialog = true
+                        vm.refreshConnectedDevices()
+                    },
+                    onRemoteCommand = { action, value -> vm.sendRemoteCommand(action, value) },
                     onUpdateSettings = { vm.updateSettings(it) },
                     onPickTrackCanvas = onPickTrackCanvas,
                     onClearTrackCanvas = { vm.clearCustomTrackCanvas(it) },
@@ -433,6 +475,11 @@ fun SymphotificApp(
                     onUpdateSettings = { vm.updateSettings(it) },
                     onRefreshUsb = { vm.playerController.refreshUsbStatus() },
                     onOpenDrive = { currentTab = SymphoTab.DRIVE },
+                    onOpenConnectDialog = {
+                        showConnectDialog = true
+                        vm.refreshConnectedDevices()
+                    },
+                    connectDeviceCount = connectDevices.size,
                     onQuickSignIn = { vm.signInWithGoogle(settings.gdriveClientId, settings.gdriveClientSecret) },
                     onSignOut = { vm.signOutGoogle() },
                     onSyncNow = { vm.syncListeningLogNow(silent = false) },
@@ -444,6 +491,202 @@ fun SymphotificApp(
             }
         }
     }
+
+    if (showConnectDialog) {
+        ConnectDevicesDialog(
+            settings = settings,
+            remoteDevices = connectDevices,
+            selectedDeviceId = selectedRemoteDeviceId,
+            refreshing = connectRefreshing,
+            onDismiss = { showConnectDialog = false },
+            onRefresh = { vm.refreshConnectedDevices() },
+            onSelectDevice = { id ->
+                vm.selectRemoteDevice(id)
+                showConnectDialog = false
+                if (id != null) currentTab = SymphoTab.PLAYER
+            },
+            onConnectManualLan = { hostPort, token -> vm.connectManualLanDevice(hostPort, token) },
+        )
+    }
+}
+
+@Composable
+private fun MiniRemoteBar(
+    remote: ConnectedDeviceStatus,
+    onOpen: () -> Unit,
+    onTogglePause: () -> Unit,
+    onNext: () -> Unit,
+) {
+    Surface(
+        tonalElevation = 4.dp,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpen() },
+    ) {
+        Column {
+            val dur = remote.durationMs.coerceAtLeast(1L)
+            val pct = (remote.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+            LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth().height(2.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Icon(
+                    Icons.Default.Devices,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        remote.trackTitle.ifBlank { remote.deviceName },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                    )
+                    Text(
+                        "Remote • ${remote.deviceName}${if (remote.trackArtist.isNotBlank()) " — ${remote.trackArtist}" else ""}",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = onTogglePause) {
+                    Icon(if (remote.playing) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Remote Play/Pause")
+                }
+                IconButton(onClick = onNext) {
+                    Icon(Icons.Default.SkipNext, contentDescription = "Remote Next")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectDevicesDialog(
+    settings: AppSettings,
+    remoteDevices: List<ConnectedDeviceStatus>,
+    selectedDeviceId: String?,
+    refreshing: Boolean,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onSelectDevice: (String?) -> Unit,
+    onConnectManualLan: (String, String) -> Unit,
+) {
+    var showManual by remember { mutableStateOf(false) }
+    var hostInput by remember { mutableStateOf("") }
+    var tokenInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.Wifi, null, tint = MaterialTheme.colorScheme.primary)
+                Text("Symphotific Connect")
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Choose which Symphotific device to monitor or control:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (selectedDeviceId == null) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                    ),
+                    modifier = Modifier.fillMaxWidth().clickable { onSelectDevice(null) },
+                ) {
+                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Headphones, null)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(settings.connectDeviceName.ifBlank { "This Phone" }, fontWeight = FontWeight.Bold)
+                            Text("Local Phone Playback", style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (selectedDeviceId == null) Icon(Icons.Default.Check, null)
+                    }
+                }
+
+                if (remoteDevices.isEmpty()) {
+                    Text(
+                        "No other Symphotific devices discovered yet. Sign in with the same Google account on your PC or use Manual Wi-Fi Connect below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    remoteDevices.forEach { dev ->
+                        val isSel = dev.deviceId == selectedDeviceId
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isSel) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                            modifier = Modifier.fillMaxWidth().clickable { onSelectDevice(dev.deviceId) },
+                        ) {
+                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Devices, null)
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(dev.deviceName.ifBlank { "Linked Device" }, fontWeight = FontWeight.Bold)
+                                    val sub = buildString {
+                                        if (dev.playing) append("Playing: ") else if (dev.paused) append("Paused: ") else append("Idle")
+                                        if (dev.trackTitle.isNotBlank()) append(dev.trackTitle)
+                                        append(if (dev.lanUrls.isNotEmpty()) " • LAN" else " • Cloud")
+                                    }
+                                    Text(sub, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (isSel) Icon(Icons.Default.Check, null)
+                            }
+                        }
+                    }
+                }
+
+                TextButton(onClick = { showManual = !showManual }) {
+                    Text(if (showManual) "Hide Manual Wi-Fi Connect" else "Manual Wi-Fi Connect (IP:Port)")
+                }
+                if (showManual) {
+                    OutlinedTextField(
+                        value = hostInput,
+                        onValueChange = { hostInput = it },
+                        label = { Text("PC LAN Address (e.g. 192.168.1.50:17892)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = { Text("Link Token (optional if synced)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        enabled = hostInput.isNotBlank(),
+                        onClick = { onConnectManualLan(hostInput, tokenInput) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Connect via Wi-Fi")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !refreshing, onClick = onRefresh) {
+                Text(if (refreshing) "Syncing..." else "Refresh")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
 }
 
 @Composable
@@ -1489,6 +1732,12 @@ private fun PlayerScreen(
     aiLyricsLoading: Boolean,
     settings: AppSettings,
     canvasVisual: SpotifyTrackVisual?,
+    connectDevices: List<ConnectedDeviceStatus>,
+    selectedRemoteDevice: ConnectedDeviceStatus?,
+    connectTransport: String,
+    onSelectRemoteDevice: (String?) -> Unit,
+    onOpenDevicesDialog: () -> Unit,
+    onRemoteCommand: (String, Double?) -> Unit,
     onUpdateSettings: (AppSettings) -> Unit,
     onPickTrackCanvas: (String) -> Unit,
     onClearTrackCanvas: (String) -> Unit,
@@ -1501,13 +1750,68 @@ private fun PlayerScreen(
     onToggleFavorite: () -> Unit,
     onAnnotateAi: () -> Unit,
 ) {
+    if (selectedRemoteDevice != null) {
+        RemotePlayerView(
+            remote = selectedRemoteDevice,
+            transport = connectTransport,
+            onSwitchToPhone = { onSelectRemoteDevice(null) },
+            onOpenDevicesDialog = onOpenDevicesDialog,
+            onRemoteCommand = onRemoteCommand,
+        )
+        return
+    }
+
     val track = playback.currentTrack
     if (track == null) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Default.Headphones, null, modifier = Modifier.size(54.dp), tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.height(10.dp))
-                Text("Select a local or Google Drive track to play", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(
+            modifier = Modifier.fillMaxSize().padding(20.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(Icons.Default.Headphones, null, modifier = Modifier.size(54.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(10.dp))
+            Text("Select a local or Google Drive track to play", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(14.dp))
+            OutlinedButton(onClick = onOpenDevicesDialog) {
+                Icon(Icons.Default.Devices, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (connectDevices.isEmpty()) "Symphotific Connect (0 Devices)"
+                    else "Control Linked Device (${connectDevices.size})"
+                )
+            }
+            if (connectDevices.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                connectDevices.take(3).forEach { dev ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .clickable { onSelectRemoteDevice(dev.deviceId) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Default.Devices, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(dev.deviceName, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    dev.trackTitle.ifBlank { if (dev.playing) "Playing" else "Idle" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(onClick = { onSelectRemoteDevice(dev.deviceId) }) {
+                                Text("Control")
+                            }
+                        }
+                    }
+                }
             }
         }
         return
@@ -1528,12 +1832,17 @@ private fun PlayerScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        // Track header + Audio Signal Path badge
+        // Track header + Audio Signal Path + Devices Switcher
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(track.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("${track.artist} — ${track.album}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            AssistChip(
+                onClick = onOpenDevicesDialog,
+                leadingIcon = { Icon(Icons.Default.Devices, null, modifier = Modifier.size(16.dp)) },
+                label = { Text(if (connectDevices.isEmpty()) "Devices" else "${connectDevices.size}") },
+            )
             IconButton(onClick = onToggleFavorite) {
                 Icon(
                     if (track.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
@@ -1754,6 +2063,185 @@ private fun PlayerScreen(
                     null,
                     tint = if (playback.repeatMode != Player.REPEAT_MODE_OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemotePlayerView(
+    remote: ConnectedDeviceStatus,
+    transport: String,
+    onSwitchToPhone: () -> Unit,
+    onOpenDevicesDialog: () -> Unit,
+    onRemoteCommand: (String, Double?) -> Unit,
+) {
+    var livePosMs by remember(remote.deviceId, remote.positionMs, remote.updatedAtMs) {
+        mutableStateOf(remote.positionMs)
+    }
+    var volSlider by remember(remote.deviceId, remote.volume) {
+        mutableFloatStateOf(remote.volume.toFloat().coerceIn(0f, 100f))
+    }
+
+    LaunchedEffect(remote.deviceId, remote.playing, remote.positionMs, remote.durationMs, remote.updatedAtMs) {
+        livePosMs = remote.positionMs
+        if (!remote.playing || remote.durationMs <= 0L) return@LaunchedEffect
+        val startWall = System.currentTimeMillis()
+        while (true) {
+            kotlinx.coroutines.delay(250L)
+            val elapsed = System.currentTimeMillis() - startWall
+            livePosMs = (remote.positionMs + elapsed).coerceAtMost(remote.durationMs)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AssistChip(
+                onClick = onOpenDevicesDialog,
+                leadingIcon = { Icon(Icons.Default.Devices, null, modifier = Modifier.size(16.dp)) },
+                label = { Text("Controlling: ${remote.deviceName}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(onClick = onSwitchToPhone) {
+                Text("This Phone", fontSize = 12.sp)
+            }
+        }
+
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        "${if (transport == "lan") "LAN Direct" else "Cloud Relay"} • ${if (remote.playing) "Playing" else if (remote.paused) "Paused" else "Idle"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+                Icon(
+                    Icons.Default.Devices,
+                    contentDescription = null,
+                    modifier = Modifier.size(64.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    remote.trackTitle.ifBlank { "No Active Track on ${remote.deviceName}" },
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    buildString {
+                        append(remote.trackArtist.ifBlank { remote.platform.uppercase() })
+                        if (remote.trackAlbum.isNotBlank()) append(" — ${remote.trackAlbum}")
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (remote.format.isNotBlank() || remote.sampleRate != null) {
+                    val spec = buildString {
+                        if (remote.format.isNotBlank()) append(remote.format)
+                        if (remote.bitDepth != null) append(" • ${remote.bitDepth}-bit")
+                        if (remote.sampleRate != null) append(" • ${remote.sampleRate / 1000.0} kHz")
+                    }
+                    AssistChip(onClick = {}, label = { Text(spec) })
+                }
+            }
+        }
+
+        val dur = remote.durationMs.coerceAtLeast(1L)
+        Slider(
+            value = (livePosMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f),
+            onValueChange = { frac ->
+                val target = (frac * dur).toLong()
+                livePosMs = target
+                onRemoteCommand("seek", target.toDouble())
+            },
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(SymphotificDatabase.formatDurationMmSs(livePosMs), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(SymphotificDatabase.formatDurationMmSs(dur), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = { onRemoteCommand("toggle_shuffle", null) }) {
+                Icon(
+                    Icons.Default.Shuffle,
+                    null,
+                    tint = if (remote.shuffle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            IconButton(onClick = { onRemoteCommand("prev", null) }) {
+                Icon(Icons.Default.SkipPrevious, null, modifier = Modifier.size(34.dp))
+            }
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(64.dp).clickable { onRemoteCommand("toggle_pause", null) },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (remote.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = "Remote Play/Pause",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(34.dp),
+                    )
+                }
+            }
+            IconButton(onClick = { onRemoteCommand("next", null) }) {
+                Icon(Icons.Default.SkipNext, null, modifier = Modifier.size(34.dp))
+            }
+            IconButton(onClick = { onRemoteCommand("cycle_repeat", null) }) {
+                Icon(
+                    if (remote.repeatMode == "one") Icons.Default.RepeatOne else Icons.Default.Repeat,
+                    null,
+                    tint = if (remote.repeatMode != "off") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Default.VolumeUp, null, tint = MaterialTheme.colorScheme.primary)
+                Slider(
+                    value = volSlider,
+                    onValueChange = { v -> volSlider = v },
+                    onValueChangeFinished = {
+                        onRemoteCommand("volume", volSlider.toDouble().coerceIn(0.0, 100.0))
+                    },
+                    valueRange = 0f..100f,
+                    modifier = Modifier.weight(1f),
+                )
+                Text("${volSlider.roundToInt()}%", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -2168,6 +2656,8 @@ private fun SettingsScreen(
     onUpdateSettings: (AppSettings) -> Unit,
     onRefreshUsb: () -> Unit,
     onOpenDrive: () -> Unit,
+    onOpenConnectDialog: () -> Unit,
+    connectDeviceCount: Int,
     onQuickSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onSyncNow: () -> Unit,
@@ -2241,6 +2731,37 @@ private fun SettingsScreen(
                     steps = 9,
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
+        }
+
+        // Symphotific Connect (All-Device Control)
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Symphotific Connect (All-Device Control)", fontWeight = FontWeight.Bold)
+                Text(
+                    "Sync live playback status and control your PC or phone remotely over Wi-Fi + Google Drive.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Enable Cross-Device Control", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = settings.connectEnabled,
+                        onCheckedChange = { onUpdateSettings(settings.copy(connectEnabled = it)) },
+                    )
+                }
+                OutlinedTextField(
+                    value = settings.connectDeviceName,
+                    onValueChange = { onUpdateSettings(settings.copy(connectDeviceName = it)) },
+                    label = { Text("Device Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(onClick = onOpenConnectDialog, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Devices, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Connected Devices ($connectDeviceCount)")
+                }
             }
         }
 

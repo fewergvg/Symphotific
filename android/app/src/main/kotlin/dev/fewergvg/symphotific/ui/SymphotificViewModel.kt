@@ -1,13 +1,16 @@
 package dev.fewergvg.symphotific.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.Player
 import dev.fewergvg.symphotific.audio.PlaybackUiState
 import dev.fewergvg.symphotific.audio.PlayerController
 import dev.fewergvg.symphotific.audio.UsbBitPerfectController
@@ -17,6 +20,7 @@ import dev.fewergvg.symphotific.cloud.GoogleDriveSyncClient
 import dev.fewergvg.symphotific.cloud.OAuthConnectOutcome
 import dev.fewergvg.symphotific.cloud.PendingOAuthCode
 import dev.fewergvg.symphotific.cloud.SpotifyCanvasClient
+import dev.fewergvg.symphotific.cloud.SymphotificConnectClient
 import dev.fewergvg.symphotific.cloud.UpdateDownloadProgress
 import dev.fewergvg.symphotific.cloud.UpdateInfo
 import dev.fewergvg.symphotific.data.AppIconManager
@@ -26,6 +30,8 @@ import dev.fewergvg.symphotific.data.SymphotificDatabase
 import dev.fewergvg.symphotific.lyrics.GeminiLyricsClient
 import dev.fewergvg.symphotific.lyrics.LyricsRepository
 import dev.fewergvg.symphotific.model.AppSettings
+import dev.fewergvg.symphotific.model.ConnectCommand
+import dev.fewergvg.symphotific.model.ConnectedDeviceStatus
 import dev.fewergvg.symphotific.model.DriveItem
 import dev.fewergvg.symphotific.model.DriveStatus
 import dev.fewergvg.symphotific.model.HomeLayoutConfig
@@ -54,6 +60,7 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
     private val db = SymphotificDatabase(application)
     private val usbController = UsbBitPerfectController(application)
     private val driveClient = GoogleDriveSyncClient(application, settingsStore, db)
+    private val connectClient = SymphotificConnectClient(settingsStore, driveClient)
     private val lyricsRepo = LyricsRepository(application)
     private val geminiClient = GeminiLyricsClient(application)
 
@@ -129,12 +136,28 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
     private val _spotifyTestMessage = MutableStateFlow<String?>(null)
     val spotifyTestMessage: StateFlow<String?> = _spotifyTestMessage.asStateFlow()
 
+    private val _connectDevices = MutableStateFlow<List<ConnectedDeviceStatus>>(emptyList())
+    val connectDevices: StateFlow<List<ConnectedDeviceStatus>> = _connectDevices.asStateFlow()
+
+    private val _selectedRemoteDeviceId = MutableStateFlow<String?>(null)
+    val selectedRemoteDeviceId: StateFlow<String?> = _selectedRemoteDeviceId.asStateFlow()
+
+    private val _connectTransport = MutableStateFlow("cloud")
+    val connectTransport: StateFlow<String> = _connectTransport.asStateFlow()
+
+    private val _connectRefreshing = MutableStateFlow(false)
+    val connectRefreshing: StateFlow<Boolean> = _connectRefreshing.asStateFlow()
+
     private var pendingOAuth: PendingOAuthCode? = null
     private var debouncedSyncJob: Job? = null
     private var debouncedProfileSyncJob: Job? = null
     private var lastLoadedLyricsPath: String? = null
     private var lastAiAnnotatedKey: String? = null
     private var lastCanvasPath: String? = null
+    @Volatile
+    private var isInForeground: Boolean = true
+    private val executedConnectCmdIds = HashSet<String>()
+    private val manualLanDevices = LinkedHashMap<String, ConnectedDeviceStatus>()
 
     val playerController = PlayerController(
         context = application,
@@ -153,6 +176,9 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
             scheduleAutoSyncLog()
             loadLyricsForTrack(track)
             refreshCanvasForTrack(track)
+            if (_driveStatus.value.connected && _settings.value.connectEnabled) {
+                viewModelScope.launch { runCatching { syncConnectCloud(forceWrite = true) } }
+            }
         },
         onError = { msg -> showToast(msg) },
     )
@@ -176,11 +202,61 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
             }
             if (_driveStatus.value.connected) {
                 refreshDriveFolder()
+                if (_settings.value.connectEnabled) {
+                    runCatching { syncConnectCloud(forceWrite = true) }
+                }
             }
             while (true) {
                 delay(5 * 60 * 1000L)
                 if (_driveStatus.value.connected && _settings.value.gdriveAutoSyncLog) {
                     syncListeningLogNow(silent = true)
+                }
+            }
+        }
+
+        // Symphotific Connect Cloud Relay Loop (4s when foreground & connected)
+        viewModelScope.launch {
+            var lastSig = ""
+            var lastPushMs = 0L
+            while (true) {
+                delay(4_000L)
+                if (!isInForeground || !_settings.value.connectEnabled || !_driveStatus.value.connected) {
+                    continue
+                }
+                val snap = buildLocalConnectSnapshot()
+                val sig = "${snap.playing}|${snap.trackTitle}|${snap.positionMs / 2000}|${snap.volume.toInt()}|${snap.shuffle}|${snap.repeatMode}"
+                val now = System.currentTimeMillis()
+                val force = sig != lastSig || (now - lastPushMs) >= 10_000L
+                runCatching {
+                    syncConnectCloud(forceWrite = force)
+                }.onSuccess {
+                    if (force) {
+                        lastSig = sig
+                        lastPushMs = now
+                    }
+                }
+            }
+        }
+
+        // Symphotific Connect Fast LAN Direct Polling (1.5s when controlling or LAN peer exists)
+        viewModelScope.launch {
+            while (true) {
+                delay(1_500L)
+                if (!isInForeground || !_settings.value.connectEnabled) continue
+                val token = _settings.value.connectToken
+                if (token.isBlank()) continue
+                val targets = _connectDevices.value.filter { it.lanUrls.isNotEmpty() }
+                val prioritized = _selectedRemoteDeviceId.value?.let { sel ->
+                    targets.filter { it.deviceId == sel } + targets.filter { it.deviceId != sel }
+                } ?: targets
+                for (dev in prioritized.take(2)) {
+                    val fresh = connectClient.fetchLanStatus(dev.lanUrls, token)
+                    if (fresh != null) {
+                        mergeUpdatedRemoteDevice(fresh)
+                        if (dev.deviceId == _selectedRemoteDeviceId.value) {
+                            _connectTransport.value = "lan"
+                        }
+                    }
                 }
             }
         }
@@ -233,8 +309,8 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
                 @Suppress("DEPRECATION")
                 ctx.packageManager.getPackageInfo(ctx.packageName, 0)
             }
-            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.3"
-        }.getOrDefault("0.4.3")
+            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.4"
+        }.getOrDefault("0.4.4")
     }
 
     fun checkForUpdates(silent: Boolean = false) {
@@ -559,9 +635,13 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun onAppResumed() {
+        isInForeground = true
         playerController.refreshUsbStatus()
         val latest = driveClient.getStatus()
         _driveStatus.value = latest
+        if (latest.connected && _settings.value.connectEnabled) {
+            viewModelScope.launch { runCatching { syncConnectCloud(forceWrite = false) } }
+        }
         val pending = pendingOAuth
         if (pending != null) {
             pendingOAuth = null
@@ -587,6 +667,203 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
             }
         } else if (latest.connected && _driveItems.value.isEmpty() && !_driveLoading.value) {
             refreshDriveFolder()
+        }
+    }
+
+    fun onAppPaused() {
+        isInForeground = false
+    }
+
+    // ---------- Symphotific Connect (Multi-Device Status & Remote Control) ----------
+
+    private fun readSystemVolumePercent(): Double {
+        return runCatching {
+            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            ((cur.toDouble() / max.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+        }.getOrDefault(100.0)
+    }
+
+    private fun setSystemVolumePercent(pct: Double) {
+        runCatching {
+            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val target = ((pct.coerceIn(0.0, 100.0) / 100.0) * max).toInt().coerceIn(0, max)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        }
+    }
+
+    private fun buildLocalConnectSnapshot(): ConnectedDeviceStatus {
+        val s = _settings.value
+        val pb = playback.value
+        val t = pb.currentTrack
+        val repeatStr = when (pb.repeatMode) {
+            Player.REPEAT_MODE_ALL -> "all"
+            Player.REPEAT_MODE_ONE -> "one"
+            else -> "off"
+        }
+        return ConnectedDeviceStatus(
+            deviceId = s.connectDeviceId,
+            deviceName = s.connectDeviceName.ifBlank { "Android Phone" },
+            platform = "android",
+            lanUrls = emptyList(),
+            playing = pb.playing,
+            paused = t != null && !pb.playing,
+            trackTitle = t?.title ?: "",
+            trackArtist = t?.artist ?: "",
+            trackAlbum = t?.album ?: "",
+            trackPath = t?.path,
+            format = t?.format ?: "",
+            sampleRate = t?.sampleRate,
+            bitDepth = t?.bitDepth,
+            positionMs = pb.positionMs,
+            durationMs = pb.durationMs.coerceAtLeast(t?.durationMs ?: 0L),
+            volume = readSystemVolumePercent(),
+            muted = false,
+            shuffle = pb.shuffle,
+            repeatMode = repeatStr,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun executeIncomingConnectCommand(cmd: ConnectCommand) {
+        when (cmd.action) {
+            "toggle_pause" -> playerController.togglePause()
+            "play" -> playerController.play()
+            "pause" -> playerController.pause()
+            "next" -> playerController.playNext(false)
+            "prev" -> playerController.playPrevious()
+            "seek" -> cmd.value?.let { playerController.seekTo(it.toLong().coerceAtLeast(0L)) }
+            "volume" -> cmd.value?.let { setSystemVolumePercent(it) }
+            "toggle_shuffle" -> playerController.toggleShuffle()
+            "cycle_repeat" -> playerController.cycleRepeat()
+        }
+    }
+
+    private fun mergeUpdatedRemoteDevice(updated: ConnectedDeviceStatus) {
+        if (updated.lanUrls.isNotEmpty()) {
+            manualLanDevices[updated.deviceId] = updated
+        }
+        val merged = LinkedHashMap<String, ConnectedDeviceStatus>()
+        for (d in _connectDevices.value) merged[d.deviceId] = d
+        merged[updated.deviceId] = updated
+        _connectDevices.value = merged.values.sortedByDescending { it.updatedAtMs }
+    }
+
+    private suspend fun syncConnectCloud(forceWrite: Boolean) {
+        if (!_driveStatus.value.connected || !_settings.value.connectEnabled) return
+        val local = buildLocalConnectSnapshot()
+        val (remotes, pendingForLocal, _) = connectClient.syncCloudState(
+            localSnapshot = local,
+            executedIds = executedConnectCmdIds,
+            forceWrite = forceWrite,
+        )
+        var ranAny = false
+        for (cmd in pendingForLocal) {
+            if (executedConnectCmdIds.add(cmd.id)) {
+                withContext(Dispatchers.Main) { executeIncomingConnectCommand(cmd) }
+                ranAny = true
+            }
+        }
+        if (ranAny) {
+            delay(150L)
+            val refreshedLocal = buildLocalConnectSnapshot()
+            connectClient.syncCloudState(
+                localSnapshot = refreshedLocal,
+                executedIds = executedConnectCmdIds,
+                forceWrite = true,
+            )
+        }
+        val merged = LinkedHashMap<String, ConnectedDeviceStatus>()
+        for ((id, manual) in manualLanDevices) merged[id] = manual
+        for (r in remotes) {
+            val prev = merged[r.deviceId]
+            merged[r.deviceId] = if (prev != null && prev.updatedAtMs > r.updatedAtMs) prev else r
+        }
+        _connectDevices.value = merged.values.sortedByDescending { it.updatedAtMs }
+    }
+
+    fun selectRemoteDevice(deviceId: String?) {
+        _selectedRemoteDeviceId.value = deviceId
+        if (deviceId != null) {
+            val dev = _connectDevices.value.firstOrNull { it.deviceId == deviceId }
+            _connectTransport.value = if (!dev?.lanUrls.isNullOrEmpty()) "lan" else "cloud"
+            if (dev != null && dev.lanUrls.isNotEmpty()) {
+                viewModelScope.launch {
+                    val fresh = connectClient.fetchLanStatus(dev.lanUrls, _settings.value.connectToken)
+                    if (fresh != null) {
+                        mergeUpdatedRemoteDevice(fresh)
+                        _connectTransport.value = "lan"
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshConnectedDevices() {
+        if (_connectRefreshing.value) return
+        viewModelScope.launch {
+            _connectRefreshing.value = true
+            runCatching {
+                if (_driveStatus.value.connected) {
+                    syncConnectCloud(forceWrite = true)
+                }
+                val token = _settings.value.connectToken
+                if (token.isNotBlank()) {
+                    for (dev in _connectDevices.value.toList()) {
+                        if (dev.lanUrls.isNotEmpty()) {
+                            connectClient.fetchLanStatus(dev.lanUrls, token)?.let { mergeUpdatedRemoteDevice(it) }
+                        }
+                    }
+                }
+            }.onFailure { e ->
+                showToast("Device refresh failed: ${e.message ?: e}")
+            }
+            _connectRefreshing.value = false
+        }
+    }
+
+    fun sendRemoteCommand(action: String, value: Double? = null) {
+        val targetId = _selectedRemoteDeviceId.value ?: return
+        val target = _connectDevices.value.firstOrNull { it.deviceId == targetId } ?: return
+        viewModelScope.launch {
+            runCatching {
+                val local = buildLocalConnectSnapshot()
+                val (updated, transport) = connectClient.sendCommandHybrid(
+                    target = target,
+                    token = _settings.value.connectToken,
+                    localSnapshot = local,
+                    executedIds = executedConnectCmdIds,
+                    action = action,
+                    value = value,
+                )
+                _connectTransport.value = transport
+                if (updated != null) {
+                    mergeUpdatedRemoteDevice(updated)
+                }
+            }.onFailure { e ->
+                showToast("Remote control failed: ${e.message ?: e}")
+            }
+        }
+    }
+
+    fun connectManualLanDevice(hostPort: String, tokenInput: String) {
+        viewModelScope.launch {
+            _connectRefreshing.value = true
+            runCatching {
+                val dev = connectClient.probeManualLanDevice(hostPort, tokenInput)
+                if (tokenInput.isNotBlank() && tokenInput.trim() != _settings.value.connectToken) {
+                    updateSettings(_settings.value.copy(connectToken = tokenInput.trim()))
+                }
+                mergeUpdatedRemoteDevice(dev)
+                _selectedRemoteDeviceId.value = dev.deviceId
+                _connectTransport.value = "lan"
+                showToast("Connected to ${dev.deviceName}")
+            }.onFailure { e ->
+                showToast("LAN connect failed: ${e.message ?: e}")
+            }
+            _connectRefreshing.value = false
         }
     }
 

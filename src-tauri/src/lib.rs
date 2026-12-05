@@ -1,4 +1,5 @@
 mod audio;
+mod connect;
 mod gdrive;
 mod gemini;
 mod lastfm;
@@ -11,10 +12,11 @@ mod updater;
 
 use audio::AudioEngine;
 use models::{
-    AppSettings, AudioDevice, EqualizerSettings, GDriveBackupResult, GDriveCredentials, GDriveItem,
-    GDriveProfileSyncResult, GDriveRestoreResult, GDriveStatus, GDriveSyncResult, LastFmAuthToken,
-    LastFmStatus, ListeningLogEntry, LyricsPayload, PipeWireStatus, PlaybackState, Playlist,
-    SpotifyTrackVisual, Track, TrackTechnicalInfo, UpdateInfo,
+    AppSettings, AudioDevice, ConnectStatePayload, DevicePlaybackSnapshot, EqualizerSettings,
+    GDriveBackupResult, GDriveCredentials, GDriveItem, GDriveProfileSyncResult,
+    GDriveRestoreResult, GDriveStatus, GDriveSyncResult, LastFmAuthToken, LastFmStatus,
+    ListeningLogEntry, LocalTrackMetaUpdate, LyricsPayload, PipeWireStatus, PlaybackState,
+    Playlist, SpotifyTrackVisual, Track, TrackTechnicalInfo, UpdateInfo,
 };
 use mpris::MprisHandle;
 use std::process::Command;
@@ -24,6 +26,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 struct AppState {
     audio: Arc<AudioEngine>,
     mpris: MprisHandle,
+    connect: Arc<connect::ConnectHandle>,
 }
 
 #[tauri::command]
@@ -887,6 +890,49 @@ fn gdrive_clear_cache() -> Result<GDriveStatus, String> {
     gdrive::clear_cache()
 }
 
+// ---------- Symphotific Connect (Multi-Device Control) ----------
+
+#[tauri::command]
+fn connect_get_state(state: State<AppState>) -> ConnectStatePayload {
+    state.connect.get_state_payload(&state.audio)
+}
+
+#[tauri::command]
+fn connect_update_local_snapshot(meta: LocalTrackMetaUpdate, state: State<AppState>) {
+    state.connect.update_local_meta(meta);
+}
+
+#[tauri::command]
+async fn connect_refresh_devices(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectStatePayload, String> {
+    state.connect.sync_cloud_now(&state.audio, &app).await
+}
+
+#[tauri::command]
+async fn connect_send_command(
+    target_device_id: String,
+    action: String,
+    value: Option<f64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(Option<DevicePlaybackSnapshot>, String), String> {
+    state
+        .connect
+        .send_remote_command(&state.audio, &app, &target_device_id, &action, value)
+        .await
+}
+
+#[tauri::command]
+async fn connect_probe_lan_device(
+    host_port: String,
+    token: String,
+    state: State<'_, AppState>,
+) -> Result<DevicePlaybackSnapshot, String> {
+    state.connect.probe_manual_lan_device(&host_port, &token).await
+}
+
 // ---------- App Updates ----------
 
 #[tauri::command]
@@ -926,9 +972,12 @@ pub fn run() {
 
     let mpris = MprisHandle::new();
     audio.set_mpris(mpris.clone());
+    let _ = connect::ensure_connect_identity();
+    let connect = connect::ConnectHandle::new();
 
     let audio_for_setup = audio.clone();
     let mpris_for_setup = mpris.clone();
+    let connect_for_setup = connect.clone();
     let audio_for_exit = audio.clone();
     let mpris_for_exit = mpris.clone();
 
@@ -937,6 +986,7 @@ pub fn run() {
         .manage(AppState {
             audio: audio.clone(),
             mpris: mpris.clone(),
+            connect: connect.clone(),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -954,7 +1004,8 @@ pub fn run() {
                 }
             }
             audio_for_setup.spawn_observer(handle.clone());
-            mpris_for_setup.start(audio_for_setup, handle);
+            mpris_for_setup.start(audio_for_setup.clone(), handle.clone());
+            connect_for_setup.start(audio_for_setup, handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1030,6 +1081,11 @@ pub fn run() {
             gdrive_sync_listening_log,
             gdrive_sync_profile,
             gdrive_clear_cache,
+            connect_get_state,
+            connect_update_local_snapshot,
+            connect_refresh_devices,
+            connect_send_command,
+            connect_probe_lan_device,
             check_for_updates,
             install_app_update,
         ])

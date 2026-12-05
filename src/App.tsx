@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import {
   AppSettings,
   AudioDevice,
+  ConnectStatePayload,
+  DevicePlaybackSnapshot,
   EqualizerSettings,
   GDriveDownloadProgress,
   GDriveItem,
@@ -37,6 +39,7 @@ import { SettingsView } from "./components/SettingsView";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { SignalPathModal } from "./components/SignalPathModal";
 import { TrackInfoModal } from "./components/TrackInfoModal";
+import { ConnectModal } from "./components/ConnectModal";
 import {
   Cloud,
   Disc3,
@@ -46,6 +49,7 @@ import {
   Home,
   Library,
   ListMusic,
+  MonitorSmartphone,
   Moon,
   Pause,
   Play,
@@ -180,6 +184,14 @@ const DEFAULT_SETTINGS: AppSettings = {
     showVisualizer: true,
     preferSpotifyArt: true,
   },
+  connect: {
+    enabled: true,
+    deviceId: "",
+    deviceName: "",
+    token: "",
+    lanPort: 17892,
+    connectFileId: null,
+  },
 };
 
 function driveItemToVirtualTrack(item: GDriveItem): Track {
@@ -254,6 +266,9 @@ export default function App() {
 
   const [queueOpen, setQueueOpen] = useState(false);
   const [signalPathOpen, setSignalPathOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [connectState, setConnectState] = useState<ConnectStatePayload | null>(null);
+  const [connectRefreshing, setConnectRefreshing] = useState(false);
   const [inspectTrack, setInspectTrack] = useState<Track | null>(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -682,7 +697,7 @@ export default function App() {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [loadedSettings, cachedTracks, loadedPlaylists, devs, pw, pb, gdStatus] = await Promise.all([
+      const [loadedSettings, cachedTracks, loadedPlaylists, devs, pw, pb, gdStatus, cnState] = await Promise.all([
         invoke<AppSettings>("get_settings"),
         invoke<Track[]>("get_library"),
         invoke<Playlist[]>("get_playlists"),
@@ -690,6 +705,7 @@ export default function App() {
         invoke<PipeWireStatus>("get_pipewire_status"),
         invoke<PlaybackState>("get_playback_state"),
         invoke<GDriveStatus>("gdrive_get_status").catch(() => null),
+        invoke<ConnectStatePayload>("connect_get_state").catch(() => null),
       ]);
       if (!active) return;
       setSettings(loadedSettings);
@@ -698,6 +714,7 @@ export default function App() {
       setPipewire(pw);
       setPlayback(pb);
       if (gdStatus) setGdriveStatus(gdStatus);
+      if (cnState) setConnectState(cnState);
 
       if (loadedSettings.lastfm?.enabled && loadedSettings.lastfm?.sessionKey) {
         invoke("lastfm_flush_pending").catch(() => {});
@@ -810,6 +827,15 @@ export default function App() {
       const u11 = await listen<UpdateDownloadProgress>("update-download-progress", (e) => {
         setUpdateProgress(e.payload);
       });
+      const u12 = await listen<ConnectStatePayload>("connect-devices-updated", (e) => {
+        setConnectState(e.payload);
+      });
+      const u13 = await listen("connect-toggle-shuffle", () => {
+        setShuffle((s) => !s);
+      });
+      const u14 = await listen("connect-cycle-repeat", () => {
+        setRepeatMode((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"));
+      });
 
       if (disposed) {
         u1();
@@ -823,8 +849,11 @@ export default function App() {
         u9();
         u10();
         u11();
+        u12();
+        u13();
+        u14();
       } else {
-        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11);
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14);
       }
     })();
 
@@ -872,6 +901,33 @@ export default function App() {
       syncGaplessNext(queue, queueIdx, shuffle, repeatMode);
     }
   }, [queue, queueIdx, shuffle, repeatMode, syncGaplessNext]);
+
+  // Keep Symphotific Connect metadata snapshot in sync
+  useEffect(() => {
+    invoke("connect_update_local_snapshot", {
+      meta: {
+        title: currentTrack?.title ?? "",
+        artist: currentTrack?.artist ?? "",
+        album: currentTrack?.album ?? "",
+        path: currentTrack?.path ?? null,
+        format: currentTrack?.format ?? "",
+        sampleRate: currentTrack?.sampleRate ?? null,
+        bitDepth: currentTrack?.bitDepth ?? null,
+        shuffle,
+        repeatMode,
+      },
+    }).catch(() => {});
+  }, [
+    currentTrack?.path,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.album,
+    currentTrack?.format,
+    currentTrack?.sampleRate,
+    currentTrack?.bitDepth,
+    shuffle,
+    repeatMode,
+  ]);
 
   // Preload upcoming Google Drive tracks when queue structure, index, playback mode, or preload count changes
   useEffect(() => {
@@ -1733,6 +1789,36 @@ export default function App() {
 
         <button
           className="rail-btn"
+          onClick={() => {
+            setConnectOpen(true);
+            invoke<ConnectStatePayload>("connect_refresh_devices")
+              .then(setConnectState)
+              .catch(() => {});
+          }}
+          title="Symphotific Connect — All Devices"
+        >
+          <span className="rail-pill" style={{ position: "relative" }}>
+            <MonitorSmartphone size={19} />
+            {(connectState?.devices?.length ?? 0) > 0 && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: 4,
+                  right: 10,
+                  width: 7,
+                  height: 7,
+                  borderRadius: "50%",
+                  background: connectState?.devices.some((d) => d.playing) ? "#34d399" : "var(--accent)",
+                  boxShadow: "0 0 0 2px var(--bg-rail, #11131a)",
+                }}
+              />
+            )}
+          </span>
+          Devices
+        </button>
+
+        <button
+          className="rail-btn"
           onClick={() => setQueueOpen(true)}
           title="Up Next Queue (Q)"
         >
@@ -2017,6 +2103,7 @@ export default function App() {
             scanProgress={scanProgress}
             gdriveStatus={gdriveStatus}
             syncingDrive={syncingDriveLog}
+            connectState={connectState}
             updateInfo={updateInfo}
             checkingUpdates={checkingUpdates}
             installingUpdate={installingUpdate}
@@ -2027,6 +2114,12 @@ export default function App() {
             onGoogleSignedIn={handleGoogleSignedIn}
             onGoogleSignOut={handleGoogleSignOut}
             onOpenDrive={() => setTab("drive")}
+            onOpenConnect={() => {
+              setConnectOpen(true);
+              invoke<ConnectStatePayload>("connect_refresh_devices")
+                .then(setConnectState)
+                .catch(() => {});
+            }}
             onUpdateSettings={handleUpdateSettings}
             onRefreshSettings={async () => {
               const latest = await invoke<AppSettings>("get_settings");
@@ -2142,6 +2235,14 @@ export default function App() {
 
             <button
               className="icon-btn sm"
+              title="Connected Devices (Symphotific Connect)"
+              onClick={() => setConnectOpen(true)}
+            >
+              <MonitorSmartphone size={17} />
+            </button>
+
+            <button
+              className="icon-btn sm"
               title="Up Next Queue"
               onClick={() => setQueueOpen(true)}
             >
@@ -2199,6 +2300,69 @@ export default function App() {
       />
 
       <TrackInfoModal track={inspectTrack} onClose={() => setInspectTrack(null)} />
+
+      <ConnectModal
+        open={connectOpen}
+        connectState={connectState}
+        refreshing={connectRefreshing}
+        gdriveConnected={Boolean(gdriveStatus?.connected)}
+        onClose={() => setConnectOpen(false)}
+        onRefresh={async () => {
+          setConnectRefreshing(true);
+          try {
+            const next = await invoke<ConnectStatePayload>("connect_refresh_devices");
+            setConnectState(next);
+          } catch (e) {
+            showToast(`Device sync failed: ${e}`);
+          } finally {
+            setConnectRefreshing(false);
+          }
+        }}
+        onSendCommand={async (targetDeviceId, action, value) => {
+          try {
+            const [updated] = await invoke<[DevicePlaybackSnapshot | null, string]>(
+              "connect_send_command",
+              { targetDeviceId, action, value: value ?? null }
+            );
+            if (updated) {
+              setConnectState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      devices: prev.devices.map((d) =>
+                        d.deviceId === updated.deviceId ? updated : d
+                      ),
+                    }
+                  : prev
+              );
+            }
+          } catch (e) {
+            showToast(`Remote command failed: ${e}`);
+          }
+        }}
+        onProbeLan={async (hostPort, token) => {
+          try {
+            const dev = await invoke<DevicePlaybackSnapshot>("connect_probe_lan_device", {
+              hostPort,
+              token,
+            });
+            setConnectState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    devices: [
+                      dev,
+                      ...prev.devices.filter((d) => d.deviceId !== dev.deviceId),
+                    ],
+                  }
+                : prev
+            );
+            showToast(`Connected to ${dev.deviceName}`);
+          } catch (e) {
+            showToast(`Manual connect failed: ${e}`);
+          }
+        }}
+      />
 
       {toast && <div className="toast-pill">{toast}</div>}
     </div>
