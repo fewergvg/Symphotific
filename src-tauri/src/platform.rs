@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
 
 /// Suppress extra console windows when spawning helper processes on Windows.
 #[allow(unused_variables)]
