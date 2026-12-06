@@ -285,7 +285,7 @@ export function ConnectModal({
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontWeight: 700, fontSize: 13.5 }}>
-                This Device: {local?.deviceName || "Linux Desktop"}
+                This Device: {local?.deviceName || "Desktop"}
               </span>
               <span className={`badge ${gdriveConnected ? "lossless" : ""}`}>
                 {gdriveConnected ? "Cloud Relay Linked" : "LAN Only"}

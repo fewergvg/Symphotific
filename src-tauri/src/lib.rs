@@ -8,6 +8,7 @@ mod library;
 mod lyrics;
 mod models;
 mod mpris;
+mod platform;
 mod spotify;
 mod updater;
 
@@ -20,6 +21,7 @@ use models::{
     PlaybackState, Playlist, SpotifyTrackVisual, Track, TrackTechnicalInfo, UpdateInfo,
 };
 use mpris::MprisHandle;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -56,44 +58,56 @@ fn save_settings(settings: AppSettings, state: State<AppState>) -> Result<AppSet
 
 #[tauri::command]
 async fn pick_music_folder() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
-        // Try zenity first, then kdialog (both work seamlessly via xdg-desktop-portal on Wayland/Hyprland)
-        if let Ok(out) = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--directory",
-                "--title=Select Music Folder",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Ok(Some(s));
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(|| {
+            // Try zenity first, then kdialog (both work seamlessly via xdg-desktop-portal on Wayland/Hyprland)
+            if let Ok(out) = Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--directory",
+                    "--title=Select Music Folder",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Ok(Some(s));
+                    }
+                } else {
+                    return Ok(None);
                 }
-            } else {
-                return Ok(None);
             }
-        }
 
-        if let Ok(out) = Command::new("kdialog")
-            .args(["--getexistingdirectory", "--title", "Select Music Folder"])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Ok(Some(s));
+            if let Ok(out) = Command::new("kdialog")
+                .args(["--getexistingdirectory", "--title", "Select Music Folder"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Ok(Some(s));
+                    }
+                } else {
+                    return Ok(None);
                 }
-            } else {
-                return Ok(None);
             }
-        }
 
-        Err("Neither zenity nor kdialog is installed — enter the folder path manually.".to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+            Err("Neither zenity nor kdialog is installed — enter the folder path manually.".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(rfd::AsyncFileDialog::new()
+            .set_title("Select Music Folder")
+            .pick_folder()
+            .await
+            .map(|h| h.path().to_string_lossy().to_string()))
+    }
 }
 
 fn apply_window_icon(app: &AppHandle, path: &std::path::Path) -> Result<(), String> {
@@ -105,48 +119,78 @@ fn apply_window_icon(app: &AppHandle, path: &std::path::Path) -> Result<(), Stri
     Ok(())
 }
 
+#[allow(unused_variables)]
 async fn pick_local_file(
     title: &'static str,
     zenity_filter: &'static str,
     kdialog_filter: &'static str,
 ) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        if let Ok(out) = Command::new("zenity")
-            .args([
-                "--file-selection",
-                &format!("--title={}", title),
-                &format!("--file-filter={}", zenity_filter),
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Ok(Some(s));
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || {
+            if let Ok(out) = Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    &format!("--title={}", title),
+                    &format!("--file-filter={}", zenity_filter),
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Ok(Some(s));
+                    }
+                } else {
+                    return Ok(None);
                 }
-            } else {
-                return Ok(None);
+            }
+
+            if let Ok(out) = Command::new("kdialog")
+                .args(["--getopenfilename", ".", kdialog_filter])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Ok(Some(s));
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+
+            Err("Neither zenity nor kdialog is installed.".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+        let (label, exts_part) = zenity_filter
+            .split_once('|')
+            .map(|(l, r)| (l.trim(), r.trim()))
+            .unwrap_or(("Files", zenity_filter));
+        let mut exts: Vec<String> = Vec::new();
+        for tok in exts_part.split_whitespace() {
+            if let Some(ext) = tok.trim().strip_prefix("*.") {
+                let lower = ext.to_lowercase();
+                if !lower.is_empty() && !exts.contains(&lower) {
+                    exts.push(lower);
+                }
             }
         }
-
-        if let Ok(out) = Command::new("kdialog")
-            .args(["--getopenfilename", ".", kdialog_filter])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Ok(Some(s));
-                }
-            } else {
-                return Ok(None);
-            }
+        if !exts.is_empty() {
+            let refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+            dialog = dialog.add_filter(label, &refs);
         }
-
-        Err("Neither zenity nor kdialog is installed.".to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        Ok(dialog
+            .pick_file()
+            .await
+            .map(|h| h.path().to_string_lossy().to_string()))
+    }
 }
 
 #[tauri::command]
@@ -275,15 +319,15 @@ async fn export_listening_log(
     hires_only: Option<bool>,
     bit_perfect_only: Option<bool>,
 ) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        let ext = match format.trim().to_lowercase().as_str() {
-            "csv" => "csv",
-            "json" => "json",
-            "markdown" | "md" => "md",
-            "m3u8" | "m3u" => "m3u8",
-            other => return Err(format!("Unsupported export format: {}", other)),
-        };
+    let ext = match format.trim().to_lowercase().as_str() {
+        "csv" => "csv",
+        "json" => "json",
+        "markdown" | "md" => "md",
+        "m3u8" | "m3u" => "m3u8",
+        other => return Err(format!("Unsupported export format: {}", other)),
+    };
 
+    let (content, base_dir, default_name) = tokio::task::spawn_blocking(move || {
         let all = library::get_listening_log(None)?;
         let filtered = library::filter_listening_log(
             all,
@@ -297,7 +341,7 @@ async fn export_listening_log(
 
         let base_dir = dirs::download_dir()
             .or_else(dirs::home_dir)
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            .unwrap_or_else(std::env::temp_dir);
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -307,10 +351,17 @@ async fn export_listening_log(
             library::format_unix_compact_date(now_secs),
             ext
         );
+        Ok::<(String, std::path::PathBuf, String), String>((content, base_dir, default_name))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    #[cfg(target_os = "linux")]
+    let chosen_path_opt: Option<std::path::PathBuf> = tokio::task::spawn_blocking(move || {
         let default_path = base_dir.join(&default_name);
         let default_str = default_path.to_string_lossy().to_string();
 
-        let chosen_path = if let Ok(out) = Command::new("zenity")
+        if let Ok(out) = Command::new("zenity")
             .args([
                 "--file-selection",
                 "--save",
@@ -323,29 +374,47 @@ async fn export_listening_log(
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if s.is_empty() {
-                    return Ok(None);
+                    return None;
                 }
-                std::path::PathBuf::from(s)
-            } else {
-                return Ok(None);
+                return Some(std::path::PathBuf::from(s));
             }
-        } else if let Ok(out) = Command::new("kdialog")
+            return None;
+        }
+
+        if let Ok(out) = Command::new("kdialog")
             .args(["--getsavefilename", &default_str])
             .output()
         {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if s.is_empty() {
-                    return Ok(None);
+                    return None;
                 }
-                std::path::PathBuf::from(s)
-            } else {
-                return Ok(None);
+                return Some(std::path::PathBuf::from(s));
             }
-        } else {
-            default_path
-        };
+            return None;
+        }
 
+        Some(default_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    #[cfg(not(target_os = "linux"))]
+    let chosen_path_opt: Option<std::path::PathBuf> = rfd::AsyncFileDialog::new()
+        .set_title("Export Listening Log")
+        .set_directory(&base_dir)
+        .set_file_name(&default_name)
+        .add_filter(ext, &[ext])
+        .save_file()
+        .await
+        .map(|h| h.path().to_path_buf());
+
+    let Some(chosen_path) = chosen_path_opt else {
+        return Ok(None);
+    };
+
+    tokio::task::spawn_blocking(move || {
         let final_path = if chosen_path
             .extension()
             .and_then(|e| e.to_str())

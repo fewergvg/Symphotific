@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod imp {
 use crate::audio::AudioEngine;
 use crate::library;
 use crate::models::Track;
@@ -897,3 +899,36 @@ mod tests {
         });
     }
 }
+}
+
+#[cfg(target_os = "linux")]
+pub use imp::*;
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use crate::audio::AudioEngine;
+    use std::sync::Arc;
+    use tauri::AppHandle;
+
+    #[derive(Clone)]
+    pub struct MprisHandle;
+
+    impl MprisHandle {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn notify_state_changed(&self) {}
+
+        pub fn notify_seeked(&self, _position_ms: u64) {}
+
+        pub fn set_playback_options(&self, _shuffle: bool, _repeat_mode: &str) {}
+
+        pub fn shutdown(&self) {}
+
+        pub fn start(&self, _audio: Arc<AudioEngine>, _app: AppHandle) {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub use imp::*;

@@ -8,12 +8,89 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 use tokio::sync::Notify;
+
+#[cfg(unix)]
+struct DiscordIpcStream(UnixStream);
+
+#[cfg(unix)]
+impl DiscordIpcStream {
+    fn connect(path: &str) -> std::io::Result<Self> {
+        UnixStream::connect(path).map(Self)
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(dur)
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_write_timeout(dur)
+    }
+}
+
+#[cfg(unix)]
+impl Read for DiscordIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl Write for DiscordIpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(windows)]
+struct DiscordIpcStream(std::fs::File);
+
+#[cfg(windows)]
+impl DiscordIpcStream {
+    fn connect(path: &str) -> std::io::Result<Self> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map(Self)
+    }
+
+    fn set_read_timeout(&self, _dur: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn set_write_timeout(&self, _dur: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Read for DiscordIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(windows)]
+impl Write for DiscordIpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -336,31 +413,53 @@ pub fn build_discord_activity_payload(
     Value::Object(activity)
 }
 
-fn find_discord_ipc_sockets() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        let base = PathBuf::from(xdg);
-        dirs.push(base.clone());
-        dirs.push(base.join("app/com.discordapp.Discord"));
-        dirs.push(base.join("app/dev.vencord.Vesktop"));
-        dirs.push(base.join("snap.discord"));
+fn find_discord_ipc_sockets() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        return (0..10)
+            .map(|i| format!(r"\\.\pipe\discord-ipc-{}", i))
+            .collect();
     }
-    dirs.push(PathBuf::from("/tmp"));
 
-    let mut sockets = Vec::new();
-    for dir in dirs {
-        for i in 0..10 {
-            let candidate = dir.join(format!("discord-ipc-{}", i));
-            if candidate.exists() && !sockets.contains(&candidate) {
-                sockets.push(candidate);
+    #[cfg(unix)]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+            if let Ok(val) = std::env::var(var) {
+                let base = PathBuf::from(val);
+                if !dirs.contains(&base) {
+                    dirs.push(base.clone());
+                }
+                if var == "XDG_RUNTIME_DIR" {
+                    dirs.push(base.join("app/com.discordapp.Discord"));
+                    dirs.push(base.join("app/dev.vencord.Vesktop"));
+                    dirs.push(base.join("snap.discord"));
+                }
             }
         }
+        let tmp = PathBuf::from("/tmp");
+        if !dirs.contains(&tmp) {
+            dirs.push(tmp);
+        }
+
+        let mut sockets = Vec::new();
+        for dir in dirs {
+            for i in 0..10 {
+                let candidate = dir.join(format!("discord-ipc-{}", i));
+                if candidate.exists() {
+                    let s = candidate.to_string_lossy().to_string();
+                    if !sockets.contains(&s) {
+                        sockets.push(s);
+                    }
+                }
+            }
+        }
+        sockets
     }
-    sockets
 }
 
 struct DiscordIpcConn {
-    stream: UnixStream,
+    stream: DiscordIpcStream,
     socket_path: String,
     client_id: String,
 }
@@ -378,7 +477,7 @@ impl DiscordIpcConn {
 
         let mut last_err = String::new();
         for sock_path in sockets {
-            match UnixStream::connect(&sock_path) {
+            match DiscordIpcStream::connect(&sock_path) {
                 Ok(mut stream) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -405,7 +504,7 @@ impl DiscordIpcConn {
                             }
                             return Ok(Self {
                                 stream,
-                                socket_path: sock_path.to_string_lossy().to_string(),
+                                socket_path: sock_path,
                                 client_id: cid.to_string(),
                             });
                         }
@@ -415,7 +514,7 @@ impl DiscordIpcConn {
                     }
                 }
                 Err(e) => {
-                    last_err = format!("{}: {}", sock_path.display(), e);
+                    last_err = format!("{}: {}", sock_path, e);
                 }
             }
         }
@@ -455,7 +554,7 @@ impl DiscordIpcConn {
     }
 }
 
-fn read_ipc_response(stream: &mut UnixStream) -> Result<Value, String> {
+fn read_ipc_response<R: Read>(stream: &mut R) -> Result<Value, String> {
     let mut header = [0u8; 8];
     stream
         .read_exact(&mut header)
@@ -482,7 +581,7 @@ async fn lookup_itunes_artwork(title: &str, artist: &str) -> Option<String> {
         t.to_string()
     };
     let client = reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.5 (https://github.com/fewergvg/Symphotific)")
+        .user_agent("Symphotific/0.4.6 (https://github.com/fewergvg/Symphotific)")
         .timeout(Duration::from_secs(5))
         .build()
         .ok()?;

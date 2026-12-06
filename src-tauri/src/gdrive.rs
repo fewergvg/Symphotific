@@ -11,11 +11,12 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -114,6 +115,7 @@ fn pct_decode(input: &str) -> String {
 
 pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
+    #[cfg(unix)]
     if let Ok(mut f) = File::open("/dev/urandom") {
         if f.read_exact(&mut buf).is_ok() {
             return buf;
@@ -124,9 +126,11 @@ pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
         .map(|d| d.as_nanos())
         .unwrap_or(123456789);
     let pid = std::process::id() as u128;
+    let state_seed = RandomState::new().build_hasher().finish();
     let mut hasher = Sha256::new();
     hasher.update(nanos.to_le_bytes());
     hasher.update(pid.to_le_bytes());
+    hasher.update(state_seed.to_le_bytes());
     let digest = hasher.finalize();
     for (i, b) in buf.iter_mut().enumerate() {
         *b = digest[i % digest.len()].wrapping_add(i as u8);
@@ -321,7 +325,7 @@ fn prune_cache_if_needed(max_cache_mb: u64, keep_path: &Path) {
 
 pub(crate) fn drive_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.5")
+        .user_agent("Symphotific/0.4.6")
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| e.to_string())
@@ -499,7 +503,7 @@ pub async fn connect_oauth(client_id: &str, client_secret: &str) -> Result<GDriv
     ]);
     let auth_url = format!("{}?{}", GOOGLE_AUTH_URL, auth_query);
 
-    let _ = Command::new("xdg-open").arg(&auth_url).spawn();
+    let _ = crate::platform::open_in_browser_or_shell(&auth_url);
 
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(180), listener.accept())
         .await

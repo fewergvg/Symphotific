@@ -43,41 +43,42 @@ fn unix_now() -> i64 {
 
 pub fn data_dir() -> PathBuf {
     dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("archivetune")
 }
 
 pub fn cache_dir() -> PathBuf {
     dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("archivetune")
         .join("covers")
 }
 
 pub fn lyrics_cache_dir() -> PathBuf {
     dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("archivetune")
         .join("lyrics")
 }
 
 pub fn lyrics_ai_cache_dir() -> PathBuf {
     dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("archivetune")
         .join("lyrics_ai")
 }
 
 pub fn gdrive_audio_cache_dir() -> PathBuf {
     dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("archivetune")
         .join("gdrive_audio")
 }
 
+#[cfg(target_os = "linux")]
 fn user_hicolor_app_icon_path() -> PathBuf {
     dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("icons/hicolor/512x512/apps/archivetune.png")
 }
 
@@ -156,6 +157,7 @@ pub fn save_custom_app_icon_bytes(png_bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(out_path)
 }
 
+#[cfg(target_os = "linux")]
 fn mirror_custom_app_icon_to_user_desktop(saved: &Path) {
     // Also mirror to ~/.local/share/icons/hicolor/512x512/apps/archivetune.png for desktop launchers
     let user_icon = user_hicolor_app_icon_path();
@@ -172,6 +174,9 @@ fn mirror_custom_app_icon_to_user_desktop(saved: &Path) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn mirror_custom_app_icon_to_user_desktop(_saved: &Path) {}
+
 pub fn remove_custom_app_icon() -> Result<(), String> {
     let dir = data_dir();
     if let Ok(rd) = fs::read_dir(&dir) {
@@ -182,9 +187,12 @@ pub fn remove_custom_app_icon() -> Result<(), String> {
             }
         }
     }
-    let user_icon = user_hicolor_app_icon_path();
-    if user_icon.exists() {
-        let _ = fs::remove_file(&user_icon);
+    #[cfg(target_os = "linux")]
+    {
+        let user_icon = user_hicolor_app_icon_path();
+        if user_icon.exists() {
+            let _ = fs::remove_file(&user_icon);
+        }
     }
     Ok(())
 }

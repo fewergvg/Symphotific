@@ -2,7 +2,6 @@ use crate::library;
 use crate::models::{LastFmAuthToken, LastFmStatus};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::process::Command;
 use std::time::Duration;
 
 const LASTFM_ENDPOINT: &str = "https://ws.audioscrobbler.com/2.0/";
@@ -109,7 +108,7 @@ pub fn sign_params(params: &BTreeMap<String, String>, api_secret: &str) -> Strin
 
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.5 (https://github.com/fewergvg/Symphotific)")
+        .user_agent("Symphotific/0.4.6 (https://github.com/fewergvg/Symphotific)")
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| e.to_string())
@@ -283,7 +282,7 @@ pub async fn start_browser_auth(
         "https://www.last.fm/api/auth/?api_key={}&token={}",
         key, token
     );
-    let _ = Command::new("xdg-open").arg(&auth_url).spawn();
+    let _ = crate::platform::open_in_browser_or_shell(&auth_url);
 
     Ok(LastFmAuthToken { token, auth_url })
 }

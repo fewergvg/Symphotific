@@ -94,7 +94,13 @@ export function SignalPathDiagram({ playback, track, compact }: CardProps) {
     },
     {
       icon: <Speaker size={16} />,
-      title: sp.exclusiveMode ? "ALSA Direct Exclusive Output" : `Output Backend (${playback.currentAo || "Auto"})`,
+      title: sp.exclusiveMode
+        ? playback.audioDevice.startsWith("wasapi")
+          ? "WASAPI Exclusive Output"
+          : playback.audioDevice.startsWith("coreaudio")
+            ? "CoreAudio Exclusive Output"
+            : "ALSA Direct Exclusive Output"
+        : `Output Backend (${playback.currentAo || "Auto"})`,
       primary: sp.outputSampleRate
         ? `${sp.outputFormat || "native"} @ ${formatSampleRate(sp.outputSampleRate)} (${playback.outputChannels || "stereo"})`
         : playback.audioDevice,
@@ -103,19 +109,27 @@ export function SignalPathDiagram({ playback, track, compact }: CardProps) {
     },
     {
       icon: <AudioLines size={16} />,
-      title: "Kernel Hardware DAC Clock",
+      title: hw ? "Kernel Hardware DAC Clock" : "Hardware Output Status",
       primary: hw
         ? `${hw.cardDevice} • ${hw.format || "PCM"} @ ${formatSampleRate(hw.sampleRate)}`
-        : "No active ALSA playback subdevice detected",
+        : sp.outputSampleRate
+          ? `${sp.outputFormat || "PCM"} @ ${formatSampleRate(sp.outputSampleRate)}`
+          : "System Audio Mixer",
       secondary: hw
         ? `Access: ${hw.access || "MMAP"} • Period: ${hw.periodSize ?? "—"} / Buffer: ${hw.bufferSize ?? "—"}`
-        : "Verified live via /proc/asound/card*/pcm*/hw_params",
+        : playback.currentAo === "wasapi" || playback.currentAo === "coreaudio"
+          ? sp.exclusiveMode
+            ? "Exclusive hardware mode active"
+            : "OS native audio backend active"
+          : "No active ALSA playback subdevice detected",
       dotColor:
         hw && sp.sourceSampleRate && hw.sampleRate === sp.sourceSampleRate
           ? "#34d399"
           : hw && sp.resampled
             ? "#fbbf24"
-            : "var(--text-muted)",
+            : sp.exclusiveMode
+              ? "#34d399"
+              : "var(--text-muted)",
     },
   ];
 

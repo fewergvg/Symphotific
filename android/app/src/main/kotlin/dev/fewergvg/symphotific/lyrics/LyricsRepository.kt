@@ -66,7 +66,7 @@ class LyricsRepository(private val context: Context) {
             val req = Request.Builder()
                 .url("https://lrc.red/search.json?q=${enc(q)}")
                 .header("User-Agent", ANDROID_USER_AGENT)
-                .header("X-Client-ID", "Symphotific-Android/0.4.5")
+                .header("X-Client-ID", "Symphotific-Android/0.4.6")
                 .build()
             val body = runCatching {
                 http.newCall(req).execute().use { r ->
@@ -78,7 +78,7 @@ class LyricsRepository(private val context: Context) {
             val lrcReq = Request.Builder()
                 .url("https://lrc.red/s/$isrc.lrc")
                 .header("User-Agent", ANDROID_USER_AGENT)
-                .header("X-Client-ID", "Symphotific-Android/0.4.5")
+                .header("X-Client-ID", "Symphotific-Android/0.4.6")
                 .build()
             val lrcRaw = runCatching {
                 http.newCall(lrcReq).execute().use { r ->
@@ -200,7 +200,7 @@ class LyricsRepository(private val context: Context) {
     }
 
     companion object {
-        private const val ANDROID_USER_AGENT = "Symphotific-Android/0.4.5 (https://github.com/fewergvg/Symphotific)"
+        private const val ANDROID_USER_AGENT = "Symphotific-Android/0.4.6 (https://github.com/fewergvg/Symphotific)"
         private val LRC_TAG_REGEX = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
         private val ENHANCED_WORD_TAG_REGEX = Regex("<\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?>")
         private val FEAT_CLEAN_REGEX = Regex("\\s*[\\[(](?:feat\\.?|ft\\.?)[^)\\]]*[)\\]]", RegexOption.IGNORE_CASE)

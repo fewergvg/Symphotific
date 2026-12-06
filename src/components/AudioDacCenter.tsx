@@ -56,6 +56,9 @@ export function AudioDacCenter({
 }: Props) {
   const directDevices = devices.filter((d) => d.isHardwareDirect);
   const systemDevices = devices.filter((d) => !d.isHardwareDirect);
+  const hasLinuxAudio =
+    Boolean(pipewire?.available) ||
+    devices.some((d) => d.backend === "pipewire" || d.backend === "alsa-direct" || d.backend === "alsa");
 
   const handleBandChange = (idx: number, val: number) => {
     const nextBands = [...(playback.eq.bands.length === 10 ? playback.eq.bands : Array(10).fill(0))];
@@ -85,7 +88,9 @@ export function AudioDacCenter({
         <div>
           <div className="page-title">Audio &amp; DAC Engine</div>
           <div className="track-sub">
-            Bit-perfect playback, exclusive ALSA hardware DACs, PipeWire rate matching &amp; DSP
+            {hasLinuxAudio
+              ? "Bit-perfect playback, exclusive ALSA hardware DACs, PipeWire rate matching & DSP"
+              : "Bit-perfect playback, exclusive WASAPI / CoreAudio hardware DACs & DSP"}
           </div>
         </div>
         <button className="pill-btn" onClick={onRefreshDevices} disabled={refreshingDevices}>
@@ -130,7 +135,7 @@ export function AudioDacCenter({
               <div style={{ flex: 1 }}>
                 <div className="setting-title">Bit-Perfect Direct Mode</div>
                 <div className="setting-desc">
-                  Bypasses resamplers, ReplayGain, EQ, and software volume scaling (locks 100% unity gain). Enables ALSA exclusive access when an <code>alsa/hw:</code> DAC is selected.
+                  Bypasses resamplers, ReplayGain, EQ, and software volume scaling (locks 100% unity gain). Enables exclusive hardware access when an exclusive DAC output is selected.
                 </div>
               </div>
               <button
@@ -187,7 +192,8 @@ export function AudioDacCenter({
             )}
           </div>
 
-          {/* PipeWire Dynamic Sample Rate Card */}
+          {/* PipeWire Dynamic Sample Rate Card (Linux) */}
+          {hasLinuxAudio && (
           <div className="card">
             <div className="card-heading">
               <Zap size={18} color="var(--accent)" />
@@ -261,6 +267,7 @@ export function AudioDacCenter({
               </div>
             )}
           </div>
+          )}
         </div>
       </div>
 
@@ -271,14 +278,24 @@ export function AudioDacCenter({
           <span>Hardware DACs &amp; Audio Output Devices</span>
         </div>
         <div className="track-sub" style={{ marginBottom: 14 }}>
-          Choose a <strong>Direct Hardware ALSA DAC (<code>alsa/hw:X,Y</code>)</strong> for exclusive bit-perfect hardware passthrough, or <strong>Auto / PipeWire</strong> for shared desktop audio with native clock switching.
+          {hasLinuxAudio ? (
+            <>
+              Choose a <strong>Direct Hardware ALSA DAC (<code>alsa/hw:X,Y</code>)</strong> for exclusive bit-perfect hardware passthrough, or <strong>Auto / PipeWire</strong> for shared desktop audio with native clock switching.
+            </>
+          ) : (
+            <>
+              Choose an <strong>Exclusive Hardware DAC (WASAPI / CoreAudio)</strong> for bit-perfect passthrough, or <strong>System Default (Auto)</strong> for shared desktop audio.
+            </>
+          )}
         </div>
 
         {directDevices.length > 0 && (
           <div className="device-group">
             <div className="device-group-label">
               <Usb size={14} />
-              ALSA Direct Hardware DACs (Exclusive Bit-Perfect)
+              {hasLinuxAudio
+                ? "ALSA Direct Hardware DACs (Exclusive Bit-Perfect)"
+                : "Exclusive Hardware DACs (Bit-Perfect)"}
             </div>
             {directDevices.map((dev) => {
               const selected = playback.audioDevice === dev.id;
@@ -292,7 +309,13 @@ export function AudioDacCenter({
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <span style={{ fontWeight: 700, fontSize: 14 }}>{dev.name}</span>
                       {dev.isUsbDac && <span className="badge hires">USB DAC</span>}
-                      <span className="badge accent">ALSA Direct</span>
+                      <span className="badge accent">
+                        {dev.backend === "wasapi"
+                          ? "WASAPI Exclusive"
+                          : dev.backend === "coreaudio"
+                            ? "CoreAudio Exclusive"
+                            : "ALSA Direct"}
+                      </span>
                       {dev.dacInfo?.supportsDsd && <span className="badge lossless">DSD</span>}
                     </div>
                     <div className="track-sub" style={{ marginTop: 3 }}>
@@ -322,7 +345,7 @@ export function AudioDacCenter({
         <div className="device-group" style={{ marginTop: 16 }}>
           <div className="device-group-label">
             <Cpu size={14} />
-            PipeWire &amp; System Audio Outputs
+            {hasLinuxAudio ? "PipeWire & System Audio Outputs" : "System Audio Outputs"}
           </div>
           {systemDevices.map((dev) => {
             const selected = playback.audioDevice === dev.id;

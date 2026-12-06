@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,20 +37,23 @@ fn hex_random(byte_len: usize) -> String {
 }
 
 fn detect_default_device_name() -> String {
-    if let Ok(host) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = host.trim();
-        if !trimmed.is_empty() {
-            return format!("{} (Linux)", trimmed);
-        }
+    let os_label = crate::platform::current_os_display_name();
+    if let Some(host) = crate::platform::detect_hostname() {
+        return format!("{} ({})", host, os_label);
     }
-    "Linux Desktop".to_string()
+    format!("{} Desktop", os_label)
 }
 
 pub fn ensure_connect_identity() -> crate::models::ConnectSettings {
     let mut settings = library::load_app_settings();
     let mut changed = false;
     if settings.connect.device_id.trim().is_empty() {
-        settings.connect.device_id = format!("lin-{}", hex_random(8));
+        let prefix = match crate::platform::current_os_id() {
+            "macos" => "mac",
+            "windows" => "win",
+            _ => "lin",
+        };
+        settings.connect.device_id = format!("{}-{}", prefix, hex_random(8));
         changed = true;
     }
     if settings.connect.device_name.trim().is_empty() {
@@ -94,6 +98,7 @@ pub fn discover_lan_ipv4s() -> Vec<String> {
         }
     }
 
+    #[cfg(target_os = "linux")]
     if let Ok(out) = Command::new("ip")
         .args(["-4", "-o", "addr", "show", "scope", "global"])
         .output()
@@ -248,7 +253,7 @@ impl ConnectHandle {
         DevicePlaybackSnapshot {
             device_id: cfg.device_id,
             device_name: cfg.device_name,
-            platform: "linux".to_string(),
+            platform: crate::platform::current_os_id().to_string(),
             lan_urls: urls,
             playing: pb.playing && !pb.paused,
             paused: pb.paused,

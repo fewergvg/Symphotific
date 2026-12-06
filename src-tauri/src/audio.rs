@@ -6,7 +6,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -16,6 +17,124 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const EQ_FREQS: [u32; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+#[cfg(unix)]
+struct MpvIpcStream(UnixStream);
+
+#[cfg(unix)]
+impl MpvIpcStream {
+    fn connect(path: &str) -> std::io::Result<Self> {
+        UnixStream::connect(path).map(Self)
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(dur)
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_write_timeout(dur)
+    }
+}
+
+#[cfg(unix)]
+impl Read for MpvIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl Write for MpvIpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(windows)]
+struct MpvIpcStream(std::fs::File);
+
+#[cfg(windows)]
+impl MpvIpcStream {
+    fn connect(path: &str) -> std::io::Result<Self> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map(Self)
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    fn set_read_timeout(&self, _dur: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn set_write_timeout(&self, _dur: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Read for MpvIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(windows)]
+impl Write for MpvIpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn mpv_ipc_path(pid: u32) -> String {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir()
+            .join(format!("archivetune-mpv-{}.sock", pid))
+            .to_string_lossy()
+            .to_string()
+    }
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\archivetune-mpv-{}", pid)
+    }
+}
+
+fn mpv_ipc_exists(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        Path::new(path).exists()
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        true
+    }
+}
+
+fn is_exclusive_capable_device(device: &str) -> bool {
+    device.starts_with("alsa/hw:")
+        || device == "wasapi"
+        || device.starts_with("wasapi/")
+        || device == "coreaudio"
+        || device.starts_with("coreaudio/")
+}
 
 #[derive(Default, Clone)]
 struct SourceSpec {
@@ -44,7 +163,7 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new() -> Self {
         let pid = std::process::id();
-        let socket_path = format!("/tmp/archivetune-mpv-{}.sock", pid);
+        let socket_path = mpv_ipc_path(pid);
         let state = PlaybackState {
             playing: false,
             paused: false,
@@ -145,26 +264,27 @@ impl AudioEngine {
         let mut child_guard = self.child.lock();
         if let Some(ref mut c) = *child_guard {
             if let Ok(None) = c.try_wait() {
-                if Path::new(&self.socket_path).exists() {
+                if mpv_ipc_exists(&self.socket_path) && MpvIpcStream::connect(&self.socket_path).is_ok() {
                     return Ok(());
                 }
             }
         }
 
+        #[cfg(unix)]
         let _ = fs::remove_file(&self.socket_path);
         self.stderr_lines.lock().clear();
 
         let st = self.state.lock().clone();
 
-        let mut cmd = Command::new("mpv");
+        let mpv_bin = crate::platform::find_mpv_binary();
+        let mut cmd = Command::new(&mpv_bin);
+        crate::platform::hide_console_window(&mut cmd);
         cmd.arg("--idle=yes")
             .arg("--no-video")
             .arg("--term-status-msg=")
             .arg("--audio-display=no")
             .arg("--no-config")
             .arg("--msg-level=all=warn,ao=info")
-            .arg("--alsa-resample=no")
-            .arg("--pipewire-buffer=native")
             .arg("--audio-client-name=Symphotific")
             .arg(format!(
                 "--gapless-audio={}",
@@ -172,6 +292,12 @@ impl AudioEngine {
             ))
             .arg(format!("--input-ipc-server={}", self.socket_path))
             .arg(format!("--audio-device={}", st.audio_device));
+
+        #[cfg(target_os = "linux")]
+        {
+            cmd.arg("--alsa-resample=no")
+                .arg("--pipewire-buffer=native");
+        }
 
         if st.bit_perfect {
             cmd.arg("--audio-samplerate=0")
@@ -181,9 +307,11 @@ impl AudioEngine {
                 .arg("--speed=1.0")
                 .arg("--volume=100")
                 .arg("--mute=no");
-            if st.audio_device.starts_with("alsa/hw:") {
-                cmd.arg("--audio-exclusive=yes")
-                    .arg("--audio-wait-open=0.15");
+            if is_exclusive_capable_device(&st.audio_device) {
+                cmd.arg("--audio-exclusive=yes");
+                if st.audio_device.starts_with("alsa/hw:") {
+                    cmd.arg("--audio-wait-open=0.15");
+                }
             }
         } else {
             cmd.arg(format!("--volume={}", st.volume))
@@ -196,12 +324,20 @@ impl AudioEngine {
             }
         }
 
+        let missing_hint = if cfg!(target_os = "macos") {
+            "install with: brew install mpv"
+        } else if cfg!(target_os = "windows") {
+            "install with: winget install mpv (or place mpv.exe next to Symphotific.exe)"
+        } else {
+            "is mpv installed?"
+        };
+
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to start mpv (is mpv installed?): {}", e))?;
+            .map_err(|e| format!("Failed to start mpv ({}): {}", missing_hint, e))?;
 
         if let Some(stdout) = child.stdout.take() {
             spawn_mpv_log_reader(stdout, self.stderr_lines.clone());
@@ -214,11 +350,9 @@ impl AudioEngine {
         drop(child_guard);
 
         for _ in 0..80 {
-            if Path::new(&self.socket_path).exists() {
-                if UnixStream::connect(&self.socket_path).is_ok() {
-                    self.generation.fetch_add(1, Ordering::SeqCst);
-                    return Ok(());
-                }
+            if mpv_ipc_exists(&self.socket_path) && MpvIpcStream::connect(&self.socket_path).is_ok() {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -250,7 +384,7 @@ impl AudioEngine {
             "command": command,
             "request_id": req_id
         });
-        let mut stream = UnixStream::connect(&self.socket_path).ok()?;
+        let mut stream = MpvIpcStream::connect(&self.socket_path).ok()?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
         let msg = format!("{}\n", payload);
@@ -276,6 +410,7 @@ impl AudioEngine {
         let _ = self.send_ipc(json!(["set_property", name, val]));
     }
 
+    #[cfg(target_os = "linux")]
     fn maybe_apply_pipewire_rate(&self, sample_rate: Option<u32>) -> bool {
         let (pw_auto, audio_device) = {
             let st = self.state.lock();
@@ -305,6 +440,12 @@ impl AudioEngine {
         false
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn maybe_apply_pipewire_rate(&self, _sample_rate: Option<u32>) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn reset_pipewire_forced_rate(&self) {
         if *self.pw_forced_rate.lock() {
             let _ = Command::new("pw-metadata")
@@ -314,6 +455,12 @@ impl AudioEngine {
                 .status();
             *self.pw_forced_rate.lock() = false;
         }
+        *self.last_pw_rate.lock() = None;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn reset_pipewire_forced_rate(&self) {
+        *self.pw_forced_rate.lock() = false;
         *self.last_pw_rate.lock() = None;
     }
 
@@ -755,7 +902,7 @@ impl AudioEngine {
             self.set_prop("mute", json!(false));
             self.set_prop(
                 "audio-exclusive",
-                json!(if st.audio_device.starts_with("alsa/hw:") {
+                json!(if is_exclusive_capable_device(&st.audio_device) {
                     "yes"
                 } else {
                     "no"
@@ -778,6 +925,7 @@ impl AudioEngine {
             let _ = c.kill();
             let _ = c.wait();
         }
+        #[cfg(unix)]
         let _ = fs::remove_file(&self.socket_path);
     }
 
@@ -799,13 +947,13 @@ impl AudioEngine {
         let mpris = self.mpris.clone();
 
         std::thread::spawn(move || loop {
-            if !Path::new(&socket_path).exists() {
+            if !mpv_ipc_exists(&socket_path) {
                 std::thread::sleep(Duration::from_millis(120));
                 continue;
             }
 
             let conn_gen = generation.load(Ordering::SeqCst);
-            let stream = match UnixStream::connect(&socket_path) {
+            let stream = match MpvIpcStream::connect(&socket_path) {
                 Ok(s) => s,
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(120));
@@ -1215,7 +1363,7 @@ fn compute_signal_path(st: &PlaybackState, src: &SourceSpec) -> SignalPathStatus
         _ => false,
     };
     let resampled = resampled_by_ao || resampled_by_hw;
-    let exclusive = st.bit_perfect && st.audio_device.starts_with("alsa/hw:");
+    let exclusive = st.bit_perfect && is_exclusive_capable_device(&st.audio_device);
 
     let (status, summary) = if !st.playing {
         ("idle".to_string(), "Playback stopped".to_string())
@@ -1227,19 +1375,31 @@ fn compute_signal_path(st: &PlaybackState, src: &SourceSpec) -> SignalPathStatus
     } else if resampled {
         let target_sr = hw_sr.or(out_sr).unwrap_or(0);
         let src_rate = src_sr.unwrap_or(0);
+        let hint = if cfg!(target_os = "linux") {
+            "enable PipeWire Auto-Rate or ALSA Direct hw: DAC"
+        } else if cfg!(target_os = "windows") {
+            "choose a WASAPI device with Bit-Perfect enabled"
+        } else {
+            "choose a CoreAudio device with Bit-Perfect enabled"
+        };
         (
             "resampled".to_string(),
             format!(
-                "Resampled ({:.1} kHz → {:.1} kHz) — enable PipeWire Auto-Rate or ALSA Direct hw: DAC",
+                "Resampled ({:.1} kHz → {:.1} kHz) — {}",
                 src_rate as f64 / 1000.0,
-                target_sr as f64 / 1000.0
+                target_sr as f64 / 1000.0,
+                hint
             ),
         )
     } else if st.bit_perfect && exclusive {
-        (
-            "bit-perfect".to_string(),
-            "Bit-Perfect Exclusive Hardware DAC (ALSA Direct)".to_string(),
-        )
+        let mode_label = if st.audio_device.starts_with("wasapi") {
+            "Bit-Perfect Exclusive Hardware DAC (WASAPI Exclusive)"
+        } else if st.audio_device.starts_with("coreaudio") {
+            "Bit-Perfect Exclusive Hardware DAC (CoreAudio Exclusive)"
+        } else {
+            "Bit-Perfect Exclusive Hardware DAC (ALSA Direct)"
+        };
+        ("bit-perfect".to_string(), mode_label.to_string())
     } else if st.bit_perfect && hw_sr.is_some() && hw_sr == src_sr {
         (
             "bit-perfect".to_string(),
@@ -1301,6 +1461,7 @@ pub fn build_eq_filter(eq: &EqualizerSettings) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn read_active_hw_params(preferred_device: &str) -> Option<HardwareOutputParams> {
     // If preferred is alsa/hw:X,Y, check that exact subdevice first
     if let Some(rest) = preferred_device.strip_prefix("alsa/hw:") {
@@ -1344,6 +1505,12 @@ pub fn read_active_hw_params(preferred_device: &str) -> Option<HardwareOutputPar
     None
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn read_active_hw_params(_preferred_device: &str) -> Option<HardwareOutputParams> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn parse_hw_params_file(path: &str, card_device: &str) -> Option<HardwareOutputParams> {
     let content = fs::read_to_string(path).ok()?;
     let trimmed = content.trim();
@@ -1385,6 +1552,7 @@ fn parse_hw_params_file(path: &str, card_device: &str) -> Option<HardwareOutputP
     Some(params)
 }
 
+#[cfg(target_os = "linux")]
 fn inspect_dac_capabilities(card: u32, device: u32, card_name: &str) -> DacCapabilities {
     let card_dir = format!("/proc/asound/card{}", card);
     let usb_id = fs::read_to_string(format!("{}/usbid", card_dir))
@@ -1483,7 +1651,8 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
     let mut devices = Vec::new();
     let mut seen = HashSet::new();
 
-    // 1. Enumerate ALSA Direct Hardware DACs first via `aplay -l` (prioritize USB DACs & Direct Hardware)
+    // 1. Enumerate ALSA Direct Hardware DACs first via `aplay -l` (Linux only)
+    #[cfg(target_os = "linux")]
     if let Ok(out) = Command::new("aplay").arg("-l").output() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
@@ -1540,7 +1709,7 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
         }
     }
 
-    // 2. Enumerate PipeWire / Auto / System outputs from mpv (skip noisy virtual ALSA resampling plugins)
+    // 2. Enumerate PipeWire / WASAPI / CoreAudio / Auto outputs from mpv
     let skip_prefixes = [
         "alsa/lavrate",
         "alsa/samplerate",
@@ -1555,7 +1724,10 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
         "sndio",
     ];
 
-    if let Ok(out) = Command::new("mpv").arg("--audio-device=help").output() {
+    let mpv_bin = crate::platform::find_mpv_binary();
+    let mut help_cmd = Command::new(&mpv_bin);
+    crate::platform::hide_console_window(&mut help_cmd);
+    if let Ok(out) = help_cmd.arg("--audio-device=help").output() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let mut parsed: Vec<(String, String)> = Vec::new();
         let mut has_bare_pipewire = false;
@@ -1603,20 +1775,31 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
                 "alsa-direct"
             } else if id.starts_with("alsa") {
                 "alsa"
+            } else if id.starts_with("wasapi") {
+                "wasapi"
+            } else if id.starts_with("coreaudio") {
+                "coreaudio"
             } else {
                 "other"
             };
+            let is_direct = backend == "alsa-direct"
+                || id.starts_with("wasapi/")
+                || id.starts_with("coreaudio/");
             if seen.insert(id.clone()) {
                 devices.push(AudioDevice {
                     name: if id == "auto" {
-                        "System Default (Auto / PipeWire)".to_string()
+                        if cfg!(target_os = "linux") {
+                            "System Default (Auto / PipeWire)".to_string()
+                        } else {
+                            "System Default (Auto)".to_string()
+                        }
                     } else {
                         desc
                     },
                     description: id.clone(),
                     id,
                     backend: backend.to_string(),
-                    is_hardware_direct: backend == "alsa-direct",
+                    is_hardware_direct: is_direct,
                     is_usb_dac: false,
                     dac_info: None,
                 });
@@ -1624,13 +1807,29 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
         }
     }
 
-    // Sort: USB DACs first, then Auto/PipeWire, then ALSA Direct hardware, then others
+    if !seen.contains("auto") {
+        devices.push(AudioDevice {
+            id: "auto".to_string(),
+            name: if cfg!(target_os = "linux") {
+                "System Default (Auto / PipeWire)".to_string()
+            } else {
+                "System Default (Auto)".to_string()
+            },
+            description: "auto".to_string(),
+            backend: "auto".to_string(),
+            is_hardware_direct: false,
+            is_usb_dac: false,
+            dac_info: None,
+        });
+    }
+
+    // Sort: USB DACs first, then Auto/PipeWire/WASAPI/CoreAudio, then Direct hardware, then others
     devices.sort_by_key(|d| {
         if d.is_usb_dac {
             0
         } else if d.id == "auto" {
             1
-        } else if d.backend == "pipewire" {
+        } else if d.backend == "pipewire" || d.backend == "wasapi" || d.backend == "coreaudio" {
             2
         } else if d.is_hardware_direct {
             3
@@ -1642,9 +1841,10 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
     devices
 }
 
+#[cfg(target_os = "linux")]
 pub fn get_pipewire_status() -> PipeWireStatus {
     let config_path = dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("pipewire/pipewire.conf.d/99-archivetune-bitperfect.conf");
 
     let mut status = PipeWireStatus {
@@ -1690,6 +1890,23 @@ pub fn get_pipewire_status() -> PipeWireStatus {
     status
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn get_pipewire_status() -> PipeWireStatus {
+    let config_path = dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("symphotific/audio.conf");
+    PipeWireStatus {
+        available: false,
+        clock_rate: None,
+        force_rate: None,
+        allowed_rates: vec![],
+        quantum: None,
+        multi_rate_configured: false,
+        config_path: config_path.to_string_lossy().to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn extract_pw_meta_value(line: &str, key: &str) -> Option<String> {
     let key_token = format!("key:'{}'", key);
     if !line.contains(&key_token) {
@@ -1701,6 +1918,7 @@ fn extract_pw_meta_value(line: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+#[cfg(target_os = "linux")]
 pub fn install_pipewire_bitperfect_config() -> Result<PipeWireStatus, String> {
     let config_dir = dirs::config_dir()
         .ok_or_else(|| "Could not resolve ~/.config directory".to_string())?
@@ -1730,6 +1948,11 @@ context.properties = {
         .status();
 
     Ok(get_pipewire_status())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_pipewire_bitperfect_config() -> Result<PipeWireStatus, String> {
+    Err("PipeWire configuration is only applicable on Linux.".to_string())
 }
 
 #[cfg(test)]
@@ -1763,6 +1986,17 @@ mod tests {
 
     #[test]
     fn mpv_engine_starts_and_accepts_ipc() {
+        let mut probe = Command::new(crate::platform::find_mpv_binary());
+        crate::platform::hide_console_window(&mut probe);
+        if !probe
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            eprintln!("Skipping mpv IPC test: mpv binary not installed on this runner");
+            return;
+        }
         let engine = AudioEngine::new();
         engine
             .ensure_started()

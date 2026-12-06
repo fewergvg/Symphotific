@@ -1357,7 +1357,7 @@ export function SettingsView({
           <div style={{ flex: 1 }}>
             <div className="setting-title">Enable Remote Status &amp; Playback Control</div>
             <div className="setting-desc">
-              Links playback status and remote controls across your Linux desktop and Android phone via direct Wi-Fi + Google Drive Cloud Relay.
+              Links playback status and remote controls across your desktop (Linux / macOS / Windows) and Android phone via direct Wi-Fi + Google Drive Cloud Relay.
               {connectState?.lanUrls?.length ? ` LAN: ${connectState.lanUrls.join(", ")}` : ""}
             </div>
           </div>
@@ -1392,7 +1392,7 @@ export function SettingsView({
             className="lastfm-input"
             style={{ width: 220 }}
             value={settings.connect?.deviceName || ""}
-            placeholder="Linux Desktop"
+            placeholder="Desktop"
             onChange={(e) =>
               onUpdateSettings({
                 ...settings,
@@ -2030,7 +2030,7 @@ export function SettingsView({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Info size={18} color="var(--accent)" />
             <span>About &amp; Updates — Symphotific</span>
-            <span className="badge accent">v0.4.5</span>
+            <span className="badge accent">v0.4.6</span>
             {updateInfo && (
               <span className={`badge ${updateInfo.updateAvailable ? "hires" : "lossless"}`}>
                 {updateInfo.updateAvailable
@@ -2075,7 +2075,7 @@ export function SettingsView({
           <div style={{ flex: 1 }}>
             <div className="setting-title">Automatically Check for Updates on Startup</div>
             <div className="setting-desc">
-              Checks GitHub Releases (<code>fewergvg/Symphotific</code>) for new Arch Linux versions when launching.
+              Checks GitHub Releases (<code>fewergvg/Symphotific</code>) for new desktop versions when launching.
             </div>
           </div>
           <button

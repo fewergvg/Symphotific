@@ -2,6 +2,7 @@ use crate::models::{UpdateDownloadProgress, UpdateInfo};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -42,6 +43,45 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+pub fn select_preferred_asset<'a>(
+    assets: &'a [Value],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<&'a Value> {
+    let find_name = |pred: &dyn Fn(&str) -> bool| -> Option<&'a Value> {
+        assets.iter().find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| n.to_lowercase())
+                .is_some_and(|lower| pred(&lower))
+        })
+    };
+
+    match target_os {
+        "windows" => find_name(&|n| n.ends_with("-setup.exe") || n.ends_with(".exe"))
+            .or_else(|| find_name(&|n| n.ends_with(".msi"))),
+        "macos" => {
+            if target_arch == "aarch64" {
+                find_name(&|n| n.ends_with(".dmg") && (n.contains("arm64") || n.contains("aarch64")))
+                    .or_else(|| find_name(&|n| n.ends_with(".dmg")))
+            } else {
+                find_name(&|n| n.ends_with(".dmg") && (n.contains("x64") || n.contains("x86_64")))
+                    .or_else(|| find_name(&|n| n.ends_with(".dmg")))
+            }
+        }
+        "linux" => find_name(&|n| n.ends_with(".pkg.tar.zst"))
+            .or_else(|| find_name(&|n| n.ends_with(".appimage")))
+            .or_else(|| find_name(&|n| n.ends_with(".deb"))),
+        _ => None,
+    }
+    .or_else(|| assets.iter().find(|a| {
+        a.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| !n.to_lowercase().ends_with(".apk"))
+    }))
+    .or_else(|| assets.first())
+}
+
 pub fn parse_github_release_json(raw: &str, current_ver: &str) -> Result<UpdateInfo, String> {
     let v: Value = serde_json::from_str(raw)
         .map_err(|e| format!("Invalid GitHub release JSON: {}", e))?;
@@ -77,14 +117,7 @@ pub fn parse_github_release_json(raw: &str, current_ver: &str) -> Result<UpdateI
     let mut asset_size = 0u64;
 
     if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
-        let preferred = assets
-            .iter()
-            .find(|a| {
-                a.get("name")
-                    .and_then(|n| n.as_str())
-                    .is_some_and(|n| n.ends_with(".pkg.tar.zst"))
-            })
-            .or_else(|| assets.first());
+        let preferred = select_preferred_asset(assets, std::env::consts::OS, std::env::consts::ARCH);
 
         if let Some(a) = preferred {
             asset_name = a.get("name").and_then(|s| s.as_str()).map(str::to_string);
@@ -196,24 +229,31 @@ pub async fn download_and_install_update(
     app: &AppHandle,
 ) -> Result<String, String> {
     let Some(url) = download_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        let _ = Command::new("xdg-open").arg(release_url).spawn();
+        let _ = crate::platform::open_in_browser_or_shell(release_url);
         return Ok("Opened GitHub Releases page in your browser.".to_string());
     };
 
     let clean_name = file_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("symphotific-update.pkg.tar.zst")
+        .unwrap_or("symphotific-update.bin")
         .to_string();
 
-    if !clean_name.ends_with(".pkg.tar.zst") {
-        let _ = Command::new("xdg-open").arg(release_url).spawn();
+    let lower = clean_name.to_lowercase();
+    let is_supported_installer = lower.ends_with(".pkg.tar.zst")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".msi")
+        || lower.ends_with(".dmg")
+        || lower.ends_with(".appimage")
+        || lower.ends_with(".deb");
+    if !is_supported_installer {
+        let _ = crate::platform::open_in_browser_or_shell(release_url);
         return Ok("Opened GitHub Releases page in your browser.".to_string());
     }
 
     let downloads_dir = dirs::download_dir()
         .or_else(dirs::cache_dir)
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        .unwrap_or_else(std::env::temp_dir);
     fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
     let target_path = downloads_dir.join(&clean_name);
     let part_path = downloads_dir.join(format!("{}.part", clean_name));
@@ -281,26 +321,36 @@ pub async fn download_and_install_update(
     );
 
     let pkg_str = target_path.to_string_lossy().to_string();
-    let install_res = tokio::task::spawn_blocking(move || {
-        Command::new("pkexec")
-            .args(["pacman", "-U", "--noconfirm", &pkg_str])
-            .output()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    if lower.ends_with(".pkg.tar.zst") {
+        let install_res = tokio::task::spawn_blocking(move || {
+            Command::new("pkexec")
+                .args(["pacman", "-U", "--noconfirm", &pkg_str])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
-    match install_res {
-        Ok(out) if out.status.success() => Ok(format!(
-            "Updated Symphotific ({})! Restart Symphotific to launch the new version.",
-            clean_name
-        )),
-        _ => Ok(format!(
-            "Downloaded {} to {}. Install with: sudo pacman -U \"{}\"",
-            clean_name,
-            target_path.display(),
-            target_path.display()
-        )),
+        return match install_res {
+            Ok(out) if out.status.success() => Ok(format!(
+                "Updated Symphotific ({})! Restart Symphotific to launch the new version.",
+                clean_name
+            )),
+            _ => Ok(format!(
+                "Downloaded {} to {}. Install with: sudo pacman -U \"{}\"",
+                clean_name,
+                target_path.display(),
+                target_path.display()
+            )),
+        };
     }
+
+    let _ = crate::platform::open_in_browser_or_shell(&pkg_str);
+    Ok(format!(
+        "Downloaded {} to {} and opened it for installation.",
+        clean_name,
+        target_path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -351,5 +401,40 @@ mod tests {
             Some("https://example.com/pkg.tar.zst")
         );
         assert_eq!(info.asset_size, 8_400_000);
+    }
+
+    #[test]
+    fn selects_cross_platform_release_assets() {
+        let json = r#"{
+            "assets": [
+                { "name": "Symphotific-v0.4.6-android.apk", "browser_download_url": "https://example.com/a.apk", "size": 1 },
+                { "name": "Symphotific-v0.4.6-macos-arm64.dmg", "browser_download_url": "https://example.com/arm64.dmg", "size": 2 },
+                { "name": "Symphotific-v0.4.6-macos-x64.dmg", "browser_download_url": "https://example.com/x64.dmg", "size": 3 },
+                { "name": "Symphotific-v0.4.6-windows-x64-setup.exe", "browser_download_url": "https://example.com/win.exe", "size": 4 },
+                { "name": "archivetune-linux-0.4.6-1-x86_64.pkg.tar.zst", "browser_download_url": "https://example.com/arch.zst", "size": 5 }
+            ]
+        }"#;
+        let v: Value = serde_json::from_str(json).unwrap();
+        let assets = v.get("assets").unwrap().as_array().unwrap();
+
+        let mac_arm = select_preferred_asset(assets, "macos", "aarch64")
+            .and_then(|a| a.get("name"))
+            .and_then(|n| n.as_str());
+        assert_eq!(mac_arm, Some("Symphotific-v0.4.6-macos-arm64.dmg"));
+
+        let mac_x64 = select_preferred_asset(assets, "macos", "x86_64")
+            .and_then(|a| a.get("name"))
+            .and_then(|n| n.as_str());
+        assert_eq!(mac_x64, Some("Symphotific-v0.4.6-macos-x64.dmg"));
+
+        let win = select_preferred_asset(assets, "windows", "x86_64")
+            .and_then(|a| a.get("name"))
+            .and_then(|n| n.as_str());
+        assert_eq!(win, Some("Symphotific-v0.4.6-windows-x64-setup.exe"));
+
+        let lin = select_preferred_asset(assets, "linux", "x86_64")
+            .and_then(|a| a.get("name"))
+            .and_then(|n| n.as_str());
+        assert_eq!(lin, Some("archivetune-linux-0.4.6-1-x86_64.pkg.tar.zst"));
     }
 }
