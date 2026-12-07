@@ -486,12 +486,21 @@ impl ConnectHandle {
 
         let cached_fid = self.cloud_file_id.lock().clone();
         let file_id = if let Some(fid) = cached_fid {
+            gdrive::ensure_file_in_folder(&client, &token, &fid, &folder_id).await;
             Some(fid)
         } else {
-            let found =
-                gdrive::search_file_by_name(&client, &token, CONNECT_STATE_FILE_NAME, Some(&folder_id))
-                    .await;
+            let found = gdrive::search_file_by_name(
+                &client,
+                &token,
+                CONNECT_STATE_FILE_NAME,
+                Some(&folder_id),
+            )
+            .await
+            .or(
+                gdrive::search_file_by_name(&client, &token, CONNECT_STATE_FILE_NAME, None).await,
+            );
             if let Some(ref f) = found {
+                gdrive::ensure_file_in_folder(&client, &token, f, &folder_id).await;
                 *self.cloud_file_id.lock() = Some(f.clone());
                 let mut s = library::load_app_settings();
                 if s.connect.connect_file_id.as_deref() != Some(f.as_str()) {

@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -37,6 +38,8 @@ const PROFILE_SYNC_FILE_NAME: &str = "symphotific-profile-sync.json";
 const MAX_SYNC_IMAGE_BYTES: usize = 1_500_000;
 
 static SYNC_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static BACKUP_FOLDER_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static BACKUP_CONSOLIDATED: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -325,7 +328,7 @@ fn prune_cache_if_needed(max_cache_mb: u64, keep_path: &Path) {
 
 pub(crate) fn drive_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.6")
+        .user_agent("Symphotific/0.4.7")
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| e.to_string())
@@ -690,16 +693,22 @@ pub(crate) async fn ensure_access_token() -> Result<String, String> {
     Ok(new_token)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-struct RawDriveFile {
-    id: String,
-    name: String,
-    mime_type: String,
+pub(crate) struct RawDriveFile {
+    pub(crate) id: String,
     #[serde(default)]
-    size: Option<String>,
+    pub(crate) name: String,
     #[serde(default)]
-    modified_time: Option<String>,
+    pub(crate) mime_type: String,
+    #[serde(default)]
+    pub(crate) size: Option<String>,
+    #[serde(default)]
+    pub(crate) modified_time: Option<String>,
+    #[serde(default)]
+    pub(crate) created_time: Option<String>,
+    #[serde(default)]
+    pub(crate) parents: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1049,55 +1058,271 @@ pub fn build_multipart_related_body(
     body
 }
 
-async fn search_folder_by_name(
+pub(crate) fn pick_canonical_backup_folder(folders: &[RawDriveFile]) -> Option<&RawDriveFile> {
+    fn pick_oldest<'a>(candidates: Vec<&'a RawDriveFile>) -> Option<&'a RawDriveFile> {
+        candidates.into_iter().min_by(|a, b| {
+            let ca = a.created_time.as_deref().unwrap_or("~");
+            let cb = b.created_time.as_deref().unwrap_or("~");
+            ca.cmp(cb).then_with(|| a.id.cmp(&b.id))
+        })
+    }
+
+    let current: Vec<&RawDriveFile> = folders
+        .iter()
+        .filter(|f| f.name == BACKUP_FOLDER_NAME)
+        .collect();
+    if !current.is_empty() {
+        return pick_oldest(current);
+    }
+
+    let legacy: Vec<&RawDriveFile> = folders
+        .iter()
+        .filter(|f| f.name == LEGACY_BACKUP_FOLDER_NAME)
+        .collect();
+    pick_oldest(legacy)
+}
+
+async fn list_backup_folders(
     client: &reqwest::Client,
     token: &str,
-    folder_name: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Vec<RawDriveFile>, String> {
     let q = format!(
-        "name = '{}' and mimeType = '{}' and trashed = false",
-        folder_name, DRIVE_FOLDER_MIME
+        "(name = '{}' or name = '{}') and mimeType = '{}' and trashed = false",
+        BACKUP_FOLDER_NAME, LEGACY_BACKUP_FOLDER_NAME, DRIVE_FOLDER_MIME
     );
-    let search_resp = client
+    let resp = client
         .get(format!("{}/files", DRIVE_API_BASE))
         .bearer_auth(token)
-        .query(&[("q", q.as_str()), ("fields", "files(id)")])
+        .query(&[
+            ("q", q.as_str()),
+            ("fields", "files(id,name,mimeType,createdTime,modifiedTime,parents)"),
+            ("orderBy", "createdTime asc"),
+            ("pageSize", "100"),
+        ])
         .send()
         .await
         .map_err(|e| format!("Failed searching Drive backup folder: {}", e))?;
-    if search_resp.status().is_success() {
-        if let Ok(list) = search_resp.json::<RawFilesListResponse>().await {
-            return Ok(list.files.first().map(|f| f.id.clone()));
-        }
+
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_google_error(st, &body));
     }
-    Ok(None)
+
+    let list: RawFilesListResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid Drive backup folder response: {}", e))?;
+    Ok(list.files)
 }
 
-pub(crate) async fn find_or_create_backup_folder(client: &reqwest::Client, token: &str) -> Result<String, String> {
-    let settings = library::load_app_settings();
-    if let Some(fid) = settings.gdrive.backup_folder_id.as_deref().filter(|s| !s.is_empty()) {
-        if let Ok(check) = client
-            .get(format!("{}/files/{}", DRIVE_API_BASE, fid))
-            .bearer_auth(token)
-            .query(&[("fields", "id,trashed")])
-            .send()
-            .await
-        {
-            if check.status().is_success() {
-                if let Ok(v) = check.json::<Value>().await {
-                    if !v.get("trashed").and_then(|t| t.as_bool()).unwrap_or(false) {
-                        return Ok(fid.to_string());
+pub(crate) async fn ensure_file_in_folder(
+    client: &reqwest::Client,
+    token: &str,
+    file_id: &str,
+    target_folder_id: &str,
+) {
+    let Ok(meta_resp) = client
+        .get(format!("{}/files/{}", DRIVE_API_BASE, file_id))
+        .bearer_auth(token)
+        .query(&[("fields", "id,parents,trashed")])
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !meta_resp.status().is_success() {
+        return;
+    }
+    let Ok(val) = meta_resp.json::<Value>().await else {
+        return;
+    };
+    if val.get("trashed").and_then(|t| t.as_bool()).unwrap_or(false) {
+        return;
+    }
+    let parents: Vec<String> = val
+        .get("parents")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let already_only_target =
+        parents.len() == 1 && parents.first().map(String::as_str) == Some(target_folder_id);
+    if already_only_target {
+        return;
+    }
+
+    let add_needed = !parents.iter().any(|p| p == target_folder_id);
+    let remove_parents: Vec<&str> = parents
+        .iter()
+        .filter(|p| p.as_str() != target_folder_id)
+        .map(String::as_str)
+        .collect();
+
+    let mut query: Vec<(&str, String)> = vec![("fields", "id,parents".to_string())];
+    if add_needed {
+        query.push(("addParents", target_folder_id.to_string()));
+    }
+    if !remove_parents.is_empty() {
+        query.push(("removeParents", remove_parents.join(",")));
+    }
+
+    let _ = client
+        .patch(format!("{}/files/{}", DRIVE_API_BASE, file_id))
+        .bearer_auth(token)
+        .query(&query)
+        .json(&json!({}))
+        .send()
+        .await;
+}
+
+async fn trash_drive_item(client: &reqwest::Client, token: &str, file_id: &str) -> bool {
+    let Ok(resp) = client
+        .patch(format!("{}/files/{}", DRIVE_API_BASE, file_id))
+        .bearer_auth(token)
+        .json(&json!({ "trashed": true }))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    resp.status().is_success()
+}
+
+async fn list_children_in_folder(
+    client: &reqwest::Client,
+    token: &str,
+    folder_id: &str,
+) -> Result<Vec<RawDriveFile>, String> {
+    let q = format!("'{}' in parents and trashed = false", folder_id);
+    list_query_all_pages(client, token, &q, 5).await
+}
+
+fn is_symphotific_sync_json(name: &str) -> bool {
+    matches!(
+        name,
+        BACKUP_FILE_NAME
+            | LEGACY_BACKUP_FILE_NAME
+            | PROFILE_SYNC_FILE_NAME
+            | "symphotific-connect-state.json"
+    )
+}
+
+async fn consolidate_duplicate_backup_folders(
+    client: &reqwest::Client,
+    token: &str,
+    folders: &[RawDriveFile],
+    canonical_id: &str,
+) {
+    if folders.len() <= 1 {
+        return;
+    }
+    let Ok(canonical_children) = list_children_in_folder(client, token, canonical_id).await else {
+        return;
+    };
+    let mut best_sync_by_name: HashMap<String, (String, u64)> = HashMap::new();
+    for c in &canonical_children {
+        if is_symphotific_sync_json(&c.name) {
+            let sz = c.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            best_sync_by_name
+                .entry(c.name.clone())
+                .and_modify(|e| {
+                    if sz > e.1 {
+                        *e = (c.id.clone(), sz);
+                    }
+                })
+                .or_insert_with(|| (c.id.clone(), sz));
+        }
+    }
+
+    for folder in folders {
+        if folder.id == canonical_id {
+            continue;
+        }
+        let Ok(children) = list_children_in_folder(client, token, &folder.id).await else {
+            continue;
+        };
+        for child in children {
+            if is_symphotific_sync_json(&child.name) {
+                let sz = child.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                if let Some((best_id, best_sz)) = best_sync_by_name.get(&child.name).cloned() {
+                    if sz > best_sz {
+                        ensure_file_in_folder(client, token, &child.id, canonical_id).await;
+                        let _ = trash_drive_item(client, token, &best_id).await;
+                        best_sync_by_name.insert(child.name.clone(), (child.id.clone(), sz));
+                    } else {
+                        let _ = trash_drive_item(client, token, &child.id).await;
+                    }
+                } else {
+                    ensure_file_in_folder(client, token, &child.id, canonical_id).await;
+                    best_sync_by_name.insert(child.name.clone(), (child.id.clone(), sz));
+                }
+            } else {
+                ensure_file_in_folder(client, token, &child.id, canonical_id).await;
+            }
+        }
+        if let Ok(remaining) = list_children_in_folder(client, token, &folder.id).await {
+            if remaining.is_empty() {
+                let _ = trash_drive_item(client, token, &folder.id).await;
+            }
+        }
+    }
+}
+
+pub(crate) async fn find_or_create_backup_folder(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<String, String> {
+    let _folder_guard = BACKUP_FOLDER_LOCK.lock().await;
+    let mut settings = library::load_app_settings();
+
+    let persist_folder_id = |settings: &mut AppSettings, fid: &str| {
+        if settings.gdrive.backup_folder_id.as_deref() != Some(fid) {
+            settings.gdrive.backup_folder_id = Some(fid.to_string());
+            let _ = library::save_app_settings(settings);
+        }
+    };
+
+    if BACKUP_CONSOLIDATED.load(Ordering::Relaxed) {
+        if let Some(fid) = settings.gdrive.backup_folder_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(check) = client
+                .get(format!("{}/files/{}", DRIVE_API_BASE, fid))
+                .bearer_auth(token)
+                .query(&[("fields", "id,trashed")])
+                .send()
+                .await
+            {
+                if check.status().is_success() {
+                    if let Ok(v) = check.json::<Value>().await {
+                        if !v.get("trashed").and_then(|t| t.as_bool()).unwrap_or(false) {
+                            return Ok(fid.to_string());
+                        }
                     }
                 }
             }
         }
     }
 
-    if let Some(existing) = search_folder_by_name(client, token, BACKUP_FOLDER_NAME).await? {
-        return Ok(existing);
-    }
-    if let Some(legacy) = search_folder_by_name(client, token, LEGACY_BACKUP_FOLDER_NAME).await? {
-        return Ok(legacy);
+    let folders = list_backup_folders(client, token).await?;
+    if let Some(canonical) = pick_canonical_backup_folder(&folders) {
+        let canonical_id = canonical.id.clone();
+        if canonical.name == LEGACY_BACKUP_FOLDER_NAME {
+            let _ = client
+                .patch(format!("{}/files/{}", DRIVE_API_BASE, canonical_id))
+                .bearer_auth(token)
+                .json(&json!({ "name": BACKUP_FOLDER_NAME }))
+                .send()
+                .await;
+        }
+        if !BACKUP_CONSOLIDATED.swap(true, Ordering::SeqCst) {
+            consolidate_duplicate_backup_folders(client, token, &folders, &canonical_id).await;
+        }
+        persist_folder_id(&mut settings, &canonical_id);
+        return Ok(canonical_id);
     }
 
     let create_resp = client
@@ -1116,10 +1341,15 @@ pub(crate) async fn find_or_create_backup_folder(client: &reqwest::Client, token
         return Err(format_google_error(status, &text));
     }
     let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    v.get("id")
+    let created_id = v
+        .get("id")
         .and_then(|s| s.as_str())
         .map(str::to_string)
-        .ok_or_else(|| "Drive did not return created folder ID".to_string())
+        .ok_or_else(|| "Drive did not return created folder ID".to_string())?;
+
+    BACKUP_CONSOLIDATED.store(true, Ordering::SeqCst);
+    persist_folder_id(&mut settings, &created_id);
+    Ok(created_id)
 }
 
 pub(crate) async fn search_file_by_name(
@@ -1141,7 +1371,7 @@ pub(crate) async fn search_file_by_name(
         .bearer_auth(token)
         .query(&[
             ("q", q.as_str()),
-            ("fields", "files(id)"),
+            ("fields", "files(id,name,mimeType,size,modifiedTime,parents)"),
             ("orderBy", "modifiedTime desc"),
         ])
         .send()
@@ -1171,6 +1401,9 @@ async fn find_existing_backup_file_id(
             if check.status().is_success() {
                 if let Ok(v) = check.json::<Value>().await {
                     if !v.get("trashed").and_then(|t| t.as_bool()).unwrap_or(false) {
+                        if let Some(fid) = folder_id {
+                            ensure_file_in_folder(client, token, file_id, fid).await;
+                        }
                         return Some(file_id.to_string());
                     }
                 }
@@ -1185,6 +1418,9 @@ async fn find_existing_backup_file_id(
             }
         }
         if let Some(id) = search_file_by_name(client, token, name, None).await {
+            if let Some(fid) = folder_id {
+                ensure_file_in_folder(client, token, &id, fid).await;
+            }
             return Some(id);
         }
     }
@@ -1682,6 +1918,7 @@ async fn find_existing_profile_file_id(
             if check.status().is_success() {
                 if let Ok(v) = check.json::<Value>().await {
                     if !v.get("trashed").and_then(|t| t.as_bool()).unwrap_or(false) {
+                        ensure_file_in_folder(client, token, fid, folder_id).await;
                         return Some(fid.to_string());
                     }
                 }
@@ -1691,7 +1928,11 @@ async fn find_existing_profile_file_id(
     if let Some(id) = search_file_by_name(client, token, PROFILE_SYNC_FILE_NAME, Some(folder_id)).await {
         return Some(id);
     }
-    search_file_by_name(client, token, PROFILE_SYNC_FILE_NAME, None).await
+    if let Some(id) = search_file_by_name(client, token, PROFILE_SYNC_FILE_NAME, None).await {
+        ensure_file_in_folder(client, token, &id, folder_id).await;
+        return Some(id);
+    }
+    None
 }
 
 pub(crate) async fn upload_drive_json_file(
@@ -2331,5 +2572,54 @@ mod tests {
         let (merged, changed) = merge_cloud_profile_settings(&local, 0, &remote);
         assert!(changed);
         assert_eq!(merged.gdrive.preload_count, 10);
+    }
+
+    #[test]
+    fn deserializes_partial_files_list_response_with_id_only() {
+        let json = r#"{
+            "files": [
+                {"id": "only-id-123"}
+            ]
+        }"#;
+        let parsed: RawFilesListResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].id, "only-id-123");
+        assert_eq!(parsed.files[0].name, "");
+        assert_eq!(parsed.files[0].mime_type, "");
+    }
+
+    #[test]
+    fn picks_single_canonical_backup_folder_deterministically() {
+        let folders = vec![
+            RawDriveFile {
+                id: "legacy-1".to_string(),
+                name: LEGACY_BACKUP_FOLDER_NAME.to_string(),
+                mime_type: DRIVE_FOLDER_MIME.to_string(),
+                size: None,
+                modified_time: None,
+                created_time: Some("2026-12-03T12:00:00Z".to_string()),
+                parents: vec![],
+            },
+            RawDriveFile {
+                id: "sym-newer".to_string(),
+                name: BACKUP_FOLDER_NAME.to_string(),
+                mime_type: DRIVE_FOLDER_MIME.to_string(),
+                size: None,
+                modified_time: None,
+                created_time: Some("2026-12-06T00:00:00Z".to_string()),
+                parents: vec![],
+            },
+            RawDriveFile {
+                id: "sym-oldest".to_string(),
+                name: BACKUP_FOLDER_NAME.to_string(),
+                mime_type: DRIVE_FOLDER_MIME.to_string(),
+                size: None,
+                modified_time: None,
+                created_time: Some("2026-12-05T15:00:00Z".to_string()),
+                parents: vec![],
+            },
+        ];
+        let picked = pick_canonical_backup_folder(&folders).unwrap();
+        assert_eq!(picked.id, "sym-oldest");
     }
 }

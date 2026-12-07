@@ -546,4 +546,14 @@ class SymphotificUnitTest {
         // Local device path must never be wiped by remote sync
         assertEquals("/data/user/0/dev.fewergvg.symphotific/files/local_banner.png", merged.discordCustomBannerLocalPath)
     }
+
+    @Test
+    fun picks_single_canonical_backup_folder_id() {
+        val candidates = listOf(
+            Triple("legacy-1", "ArchiveTune Backups", "2026-12-03T12:00:00Z"),
+            Triple("sym-newer", "Symphotific Backups", "2026-12-06T00:00:00Z"),
+            Triple("sym-oldest", "Symphotific Backups", "2026-12-05T15:00:00Z"),
+        )
+        assertEquals("sym-oldest", GoogleDriveSyncClient.pickCanonicalBackupFolderId(candidates))
+    }
 }

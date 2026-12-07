@@ -42,6 +42,7 @@ import java.security.SecureRandom
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class GoogleClientCredentials(
     val clientId: String,
@@ -82,6 +83,8 @@ class GoogleDriveSyncClient(
         .build()
 
     private val syncMutex = Mutex()
+    private val backupFolderMutex = Mutex()
+    private val backupConsolidated = AtomicBoolean(false)
     private val downloadLocksGuard = Mutex()
     private val fileDownloadLocks = HashMap<String, Mutex>()
 
@@ -423,7 +426,7 @@ class GoogleDriveSyncClient(
             repeat(maxPages.coerceAtLeast(1)) {
                 val url = buildString {
                     append("$DRIVE_API_BASE/files?pageSize=1000")
-                    append("&fields=").append(urlEnc("nextPageToken,files(id,name,mimeType,size,modifiedTime)"))
+                    append("&fields=").append(urlEnc("nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime)"))
                     append("&supportsAllDrives=true&includeItemsFromAllDrives=true")
                     append("&orderBy=").append(urlEnc("folder,name_natural"))
                     append("&q=").append(urlEnc(qStr))
@@ -1093,6 +1096,61 @@ class GoogleDriveSyncClient(
         fileId to "https://lh3.googleusercontent.com/d/$fileId"
     }
 
+    private fun ensureFileInFolder(token: String, fileId: String, targetFolderId: String) {
+        val metaReq = Request.Builder()
+            .url("$DRIVE_API_BASE/files/$fileId?fields=id,parents,trashed")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        val metaJson = runCatching {
+            http.newCall(metaReq).execute().use { r ->
+                if (!r.isSuccessful) return
+                JSONObject(r.body?.string().orEmpty())
+            }
+        }.getOrNull() ?: return
+        if (metaJson.optBoolean("trashed", false)) return
+
+        val parentsArr = metaJson.optJSONArray("parents")
+        val parents = ArrayList<String>()
+        if (parentsArr != null) {
+            for (i in 0 until parentsArr.length()) {
+                parentsArr.optString(i).takeIf { it.isNotBlank() }?.let { parents += it }
+            }
+        }
+        if (parents.size == 1 && parents[0] == targetFolderId) return
+
+        val addNeeded = targetFolderId !in parents
+        val removeParents = parents.filter { it != targetFolderId }
+        val url = buildString {
+            append("$DRIVE_API_BASE/files/$fileId?fields=id,parents")
+            if (addNeeded) append("&addParents=").append(urlEnc(targetFolderId))
+            if (removeParents.isNotEmpty()) append("&removeParents=").append(urlEnc(removeParents.joinToString(",")))
+        }
+        val patchReq = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", USER_AGENT)
+            .patch("{}".toRequestBody("application/json; charset=UTF-8".toMediaType()))
+            .build()
+        runCatching { http.newCall(patchReq).execute().close() }
+    }
+
+    private fun trashDriveItem(token: String, fileId: String): Boolean {
+        val req = Request.Builder()
+            .url("$DRIVE_API_BASE/files/$fileId")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", USER_AGENT)
+            .patch("""{"trashed":true}""".toRequestBody("application/json; charset=UTF-8".toMediaType()))
+            .build()
+        return runCatching { http.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+    }
+
+    private fun isSyncJsonName(name: String): Boolean =
+        name == BACKUP_FILE_NAME ||
+            name == LEGACY_BACKUP_FILE_NAME ||
+            name == PROFILE_SYNC_FILE_NAME ||
+            name == SymphotificConnectClient.CONNECT_STATE_FILE_NAME
+
     private suspend fun findExistingFileByNames(
         token: String,
         folderId: String,
@@ -1109,7 +1167,10 @@ class GoogleDriveSyncClient(
                 http.newCall(req).execute().use { r ->
                     if (r.isSuccessful) {
                         val v = JSONObject(r.body?.string().orEmpty())
-                        if (!v.optBoolean("trashed", false)) return fid
+                        if (!v.optBoolean("trashed", false)) {
+                            ensureFileInFolder(token, fid, folderId)
+                            return fid
+                        }
                     }
                 }
             }
@@ -1120,7 +1181,10 @@ class GoogleDriveSyncClient(
             if (!inFolder.isNullOrBlank()) return inFolder
             val anywhere = listQueryAllPages(token, "name = '$name' and trashed = false", 1)
                 .firstOrNull()?.optString("id")
-            if (!anywhere.isNullOrBlank()) return anywhere
+            if (!anywhere.isNullOrBlank()) {
+                ensureFileInFolder(token, anywhere, folderId)
+                return anywhere
+            }
         }
         return null
     }
@@ -1171,28 +1235,110 @@ class GoogleDriveSyncClient(
         }
     }
 
-    private suspend fun findOrCreateBackupFolder(token: String): String {
+    private suspend fun consolidateDuplicateFolders(
+        token: String,
+        folders: List<JSONObject>,
+        canonicalId: String,
+    ) {
+        if (folders.size <= 1) return
+        val canonicalChildren = listQueryAllPages(token, "'$canonicalId' in parents and trashed = false", 2)
+        val bestByName = HashMap<String, Pair<String, Long>>()
+        for (c in canonicalChildren) {
+            val cname = c.optString("name", "")
+            val cid = c.optString("id", "")
+            if (isSyncJsonName(cname) && cid.isNotBlank()) {
+                val sz = c.optString("size", "0").toLongOrNull() ?: 0L
+                val cur = bestByName[cname]
+                if (cur == null || sz > cur.second) {
+                    bestByName[cname] = cid to sz
+                }
+            }
+        }
+
+        for (folder in folders) {
+            val fid = folder.optString("id", "")
+            if (fid.isBlank() || fid == canonicalId) continue
+            val children = listQueryAllPages(token, "'$fid' in parents and trashed = false", 2)
+            for (child in children) {
+                val cid = child.optString("id", "")
+                val cname = child.optString("name", "")
+                if (cid.isBlank()) continue
+                if (isSyncJsonName(cname)) {
+                    val sz = child.optString("size", "0").toLongOrNull() ?: 0L
+                    val best = bestByName[cname]
+                    if (best != null) {
+                        if (sz > best.second) {
+                            ensureFileInFolder(token, cid, canonicalId)
+                            trashDriveItem(token, best.first)
+                            bestByName[cname] = cid to sz
+                        } else {
+                            trashDriveItem(token, cid)
+                        }
+                    } else {
+                        ensureFileInFolder(token, cid, canonicalId)
+                        bestByName[cname] = cid to sz
+                    }
+                } else {
+                    ensureFileInFolder(token, cid, canonicalId)
+                }
+            }
+            val remaining = listQueryAllPages(token, "'$fid' in parents and trashed = false", 1)
+            if (remaining.isEmpty()) {
+                trashDriveItem(token, fid)
+            }
+        }
+    }
+
+    private suspend fun findOrCreateBackupFolder(token: String): String = backupFolderMutex.withLock {
         val saved = settingsStore.loadGoogleTokens()
-        saved.backupFolderId?.takeIf { it.isNotBlank() }?.let { fid ->
-            val req = Request.Builder()
-                .url("$DRIVE_API_BASE/files/$fid?fields=id,trashed")
-                .header("Authorization", "Bearer $token")
-                .header("User-Agent", USER_AGENT)
-                .build()
-            runCatching {
-                http.newCall(req).execute().use { r ->
-                    if (r.isSuccessful) {
-                        val v = JSONObject(r.body?.string().orEmpty())
-                        if (!v.optBoolean("trashed", false)) return fid
+        if (backupConsolidated.get()) {
+            saved.backupFolderId?.takeIf { it.isNotBlank() }?.let { fid ->
+                val req = Request.Builder()
+                    .url("$DRIVE_API_BASE/files/$fid?fields=id,trashed")
+                    .header("Authorization", "Bearer $token")
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+                runCatching {
+                    http.newCall(req).execute().use { r ->
+                        if (r.isSuccessful) {
+                            val v = JSONObject(r.body?.string().orEmpty())
+                            if (!v.optBoolean("trashed", false)) return@withLock fid
+                        }
                     }
                 }
             }
         }
 
-        for (name in listOf(BACKUP_FOLDER_NAME, LEGACY_BACKUP_FOLDER_NAME)) {
-            val q = "name = '$name' and mimeType = '$DRIVE_FOLDER_MIME' and trashed = false"
-            val found = listQueryAllPages(token, q, maxPages = 1).firstOrNull()?.optString("id")
-            if (!found.isNullOrBlank()) return found
+        val qAll = "(name = '$BACKUP_FOLDER_NAME' or name = '$LEGACY_BACKUP_FOLDER_NAME') and mimeType = '$DRIVE_FOLDER_MIME' and trashed = false"
+        val allFolders = listQueryAllPages(token, qAll, maxPages = 1)
+        val candidates = allFolders.mapNotNull { obj ->
+            val id = obj.optString("id", "")
+            val name = obj.optString("name", "")
+            val created = obj.optString("createdTime", "~")
+            if (id.isNotBlank()) Triple(id, name, created) else null
+        }
+        val canonicalId = pickCanonicalBackupFolderId(candidates)
+        if (!canonicalId.isNullOrBlank()) {
+            val canonicalName = candidates.firstOrNull { it.first == canonicalId }?.second
+            if (canonicalName == LEGACY_BACKUP_FOLDER_NAME) {
+                val renameReq = Request.Builder()
+                    .url("$DRIVE_API_BASE/files/$canonicalId")
+                    .header("Authorization", "Bearer $token")
+                    .header("User-Agent", USER_AGENT)
+                    .patch(
+                        JSONObject().put("name", BACKUP_FOLDER_NAME).toString()
+                            .toRequestBody("application/json; charset=UTF-8".toMediaType())
+                    )
+                    .build()
+                runCatching { http.newCall(renameReq).execute().close() }
+            }
+            if (backupConsolidated.compareAndSet(false, true)) {
+                consolidateDuplicateFolders(token, allFolders, canonicalId)
+            }
+            if (saved.backupFolderId != canonicalId) {
+                settingsStore.saveGoogleTokens(saved.copy(backupFolderId = canonicalId))
+            }
+            return@withLock canonicalId
         }
 
         val createBody = JSONObject()
@@ -1209,7 +1355,10 @@ class GoogleDriveSyncClient(
         http.newCall(createReq).execute().use { r ->
             val body = r.body?.string().orEmpty()
             if (!r.isSuccessful) error(formatGoogleError(r.code, body))
-            return JSONObject(body).getString("id")
+            val createdId = JSONObject(body).getString("id")
+            backupConsolidated.set(true)
+            settingsStore.saveGoogleTokens(saved.copy(backupFolderId = createdId))
+            return@withLock createdId
         }
     }
 
@@ -1225,7 +1374,10 @@ class GoogleDriveSyncClient(
                 http.newCall(req).execute().use { r ->
                     if (r.isSuccessful) {
                         val v = JSONObject(r.body?.string().orEmpty())
-                        if (!v.optBoolean("trashed", false)) return fid
+                        if (!v.optBoolean("trashed", false)) {
+                            ensureFileInFolder(token, fid, folderId)
+                            return fid
+                        }
                     }
                 }
             }
@@ -1237,7 +1389,10 @@ class GoogleDriveSyncClient(
             if (!inFolder.isNullOrBlank()) return inFolder
             val anywhere = listQueryAllPages(token, "name = '$name' and trashed = false", 1)
                 .firstOrNull()?.optString("id")
-            if (!anywhere.isNullOrBlank()) return anywhere
+            if (!anywhere.isNullOrBlank()) {
+                ensureFileInFolder(token, anywhere, folderId)
+                return anywhere
+            }
         }
         return null
     }
@@ -1339,7 +1494,7 @@ class GoogleDriveSyncClient(
     }
 
     companion object {
-        private const val USER_AGENT = "Symphotific-Android/0.4.6"
+        private const val USER_AGENT = "Symphotific-Android/0.4.7"
         private const val GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
         private const val DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
@@ -1351,6 +1506,15 @@ class GoogleDriveSyncClient(
         private const val LEGACY_BACKUP_FILE_NAME = "archivetune-listening-log-backup.json"
         private const val PROFILE_SYNC_FILE_NAME = "symphotific-profile-sync.json"
         private const val MAX_SYNC_IMAGE_BYTES = 1_500_000
+
+        fun pickCanonicalBackupFolderId(folders: List<Triple<String, String, String>>): String? {
+            if (folders.isEmpty()) return null
+            val current = folders.filter { it.second == BACKUP_FOLDER_NAME }
+            val pool = current.ifEmpty { folders.filter { it.second == LEGACY_BACKUP_FOLDER_NAME } }
+            return pool.minWithOrNull(compareBy<Triple<String, String, String>> {
+                it.third.ifBlank { "~" }
+            }.thenBy { it.first })?.first
+        }
 
         fun mergeRemoteProfileIntoSettings(
             local: AppSettings,
