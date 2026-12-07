@@ -113,6 +113,7 @@ export function SettingsView({
   const [lfmUsername, setLfmUsername] = useState("");
   const [lfmPassword, setLfmPassword] = useState("");
   const [pendingToken, setPendingToken] = useState<LastFmAuthToken | null>(null);
+  const [showLfmAdvanced, setShowLfmAdvanced] = useState(false);
   const [lfmBusy, setLfmBusy] = useState(false);
   const [lfmMsg, setLfmMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
@@ -296,6 +297,29 @@ export function SettingsView({
     { id: "light", label: "Light", desc: "Clean Material You daylight", icon: <Sun size={18} /> },
   ];
 
+  const handleWebLogin = async () => {
+    setLfmBusy(true);
+    setLfmMsg({ text: "Waiting for Last.fm approval in your browser..." });
+    try {
+      const st = await invoke<LastFmStatus>("lastfm_web_login", {
+        apiKey,
+        apiSecret,
+      });
+      setLfmStatus(st);
+      setPendingToken(null);
+      await onRefreshSettings();
+      setLfmMsg({ text: `Connected to Last.fm as ${st.username || "user"}!` });
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes("No Last.fm API Key configured")) {
+        setShowLfmAdvanced(true);
+      }
+      setLfmMsg({ text: msg, isError: true });
+    } finally {
+      setLfmBusy(false);
+    }
+  };
+
   const handleStartBrowserAuth = async () => {
     setLfmBusy(true);
     setLfmMsg(null);
@@ -395,6 +419,7 @@ export function SettingsView({
   };
 
   const isLfmConnected = Boolean(lfmStatus?.connected || settings.lastfm?.sessionKey);
+  const hasLfmKey = Boolean(lfmStatus?.hasBuiltinKey || (apiKey.trim() && apiSecret.trim()));
   const pendingCount = lfmStatus?.pendingScrobbles ?? 0;
 
   const geminiCfg = settings.gemini || {
@@ -1744,6 +1769,9 @@ export function SettingsView({
                 ? `Connected as ${lfmStatus?.username || settings.lastfm?.username || "Last.fm User"}`
                 : "Disconnected"}
             </span>
+            {lfmStatus?.hasBuiltinKey && (
+              <span className="badge accent">Built-in App Key</span>
+            )}
           </div>
 
           {pendingCount > 0 && (
@@ -1758,112 +1786,168 @@ export function SettingsView({
           )}
         </div>
 
+        <div className="track-sub" style={{ whiteSpace: "normal", lineHeight: 1.45, marginTop: 10 }}>
+          Symphotific natively publishes playback state to <strong>macOS Now Playing / Control Center</strong>,{" "}
+          <strong>Windows SMTC</strong>, and <strong>Linux MPRIS</strong> — so external free scrobblers
+          (e.g. <strong>NepTunes</strong>, <strong>Scrobbler</strong>, <strong>Sleeve</strong> on macOS;{" "}
+          <strong>rescrobbled</strong> on Linux; <strong>Pano Scrobbler</strong> on Android) automatically detect, control,
+          and scrobble Symphotific with <strong>no API key</strong>.
+        </div>
+
         {!isLfmConnected ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 14 }}>
-            <div className="track-sub" style={{ whiteSpace: "normal", lineHeight: 1.45 }}>
-              Create a free API account at <code>last.fm/api/account/create</code> and paste your API Key &amp; Shared Secret below.
-            </div>
-
-            <div className="lastfm-form-grid">
-              <input
-                className="lastfm-input"
-                placeholder="Last.fm API Key"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-              />
-              <input
-                className="lastfm-input"
-                type="password"
-                placeholder="Last.fm API Secret"
-                value={apiSecret}
-                onChange={(e) => setApiSecret(e.target.value)}
-              />
-            </div>
-
-            <div className="segmented-tabs" style={{ alignSelf: "flex-start" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               <button
                 type="button"
-                className={`seg-btn ${lfmAuthMode === "browser" ? "active" : ""}`}
-                onClick={() => setLfmAuthMode("browser")}
+                className="pill-btn primary"
+                disabled={lfmBusy}
+                onClick={handleWebLogin}
               >
-                Browser OAuth
+                <ExternalLink size={14} />
+                {lfmBusy ? "Waiting for Last.fm..." : "Sign in with Last.fm"}
               </button>
               <button
                 type="button"
-                className={`seg-btn ${lfmAuthMode === "password" ? "active" : ""}`}
-                onClick={() => setLfmAuthMode("password")}
+                className="pill-btn sm"
+                onClick={() => setShowLfmAdvanced((v) => !v)}
               >
-                Username &amp; Password
+                {showLfmAdvanced ? "Hide Advanced / Custom Key" : "Advanced: Custom Key / Password Login"}
               </button>
             </div>
 
-            {lfmAuthMode === "browser" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="pill-btn primary"
-                    disabled={lfmBusy || !apiKey.trim() || !apiSecret.trim()}
-                    onClick={handleStartBrowserAuth}
-                  >
-                    <ExternalLink size={14} />
-                    1. Open Last.fm Auth
-                  </button>
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    disabled={lfmBusy || !pendingToken}
-                    onClick={handleCompleteBrowserAuth}
-                  >
-                    <CheckCircle2 size={14} />
-                    2. Complete Sign-In
-                  </button>
-                </div>
-
-                {pendingToken && (
-                  <div className="path-box">
-                    <span className="track-sub">Auth URL:</span>
-                    <code>{pendingToken.authUrl}</code>
-                  </div>
-                )}
+            {!hasLfmKey && (
+              <div className="track-sub" style={{ whiteSpace: "normal", lineHeight: 1.45 }}>
+                To use built-in direct scrobbling without a third-party macOS/Android scrobbler app, add a free key once from{" "}
+                <a
+                  href="https://www.last.fm/api/account/create"
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: "var(--accent)" }}
+                >
+                  last.fm/api/account/create
+                </a>{" "}
+                (synced across all devices via Google Drive), or set GitHub Secrets{" "}
+                <code>SYMPHOTIFIC_LASTFM_API_KEY</code> / <code>_SECRET</code> in release builds.
               </div>
-            ) : (
-              <form
-                onSubmit={handlePasswordLogin}
-                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            )}
+
+            {showLfmAdvanced && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                  paddingTop: 8,
+                  borderTop: "1px solid var(--border, rgba(255,255,255,0.08))",
+                }}
               >
                 <div className="lastfm-form-grid">
                   <input
                     className="lastfm-input"
-                    placeholder="Last.fm Username"
-                    value={lfmUsername}
-                    onChange={(e) => setLfmUsername(e.target.value)}
+                    placeholder="Last.fm API Key (optional if built-in)"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
                   />
                   <input
                     className="lastfm-input"
                     type="password"
-                    placeholder="Last.fm Password (never stored)"
-                    value={lfmPassword}
-                    onChange={(e) => setLfmPassword(e.target.value)}
+                    placeholder="Last.fm API Secret (optional if built-in)"
+                    value={apiSecret}
+                    onChange={(e) => setApiSecret(e.target.value)}
                   />
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+
+                <div className="segmented-tabs" style={{ alignSelf: "flex-start" }}>
                   <button
-                    type="submit"
-                    className="pill-btn primary"
-                    disabled={
-                      lfmBusy ||
-                      !apiKey.trim() ||
-                      !apiSecret.trim() ||
-                      !lfmUsername.trim() ||
-                      !lfmPassword
-                    }
+                    type="button"
+                    className={`seg-btn ${lfmAuthMode === "browser" ? "active" : ""}`}
+                    onClick={() => setLfmAuthMode("browser")}
                   >
-                    Sign In
+                    Manual Browser Token
                   </button>
-                  <span className="track-sub">Only the session token is saved; your password is never stored.</span>
+                  <button
+                    type="button"
+                    className={`seg-btn ${lfmAuthMode === "password" ? "active" : ""}`}
+                    onClick={() => setLfmAuthMode("password")}
+                  >
+                    Username &amp; Password
+                  </button>
                 </div>
-              </form>
+
+                {lfmAuthMode === "browser" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={lfmBusy || !hasLfmKey}
+                        onClick={handleStartBrowserAuth}
+                      >
+                        <ExternalLink size={14} />
+                        1. Open Last.fm Auth
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={lfmBusy || !pendingToken}
+                        onClick={handleCompleteBrowserAuth}
+                      >
+                        <CheckCircle2 size={14} />
+                        2. Complete Sign-In
+                      </button>
+                    </div>
+
+                    {pendingToken && (
+                      <div className="path-box">
+                        <span className="track-sub">Auth URL:</span>
+                        <code>{pendingToken.authUrl}</code>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={handlePasswordLogin}
+                    style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                  >
+                    <div className="lastfm-form-grid">
+                      <input
+                        className="lastfm-input"
+                        placeholder="Last.fm Username"
+                        value={lfmUsername}
+                        onChange={(e) => setLfmUsername(e.target.value)}
+                      />
+                      <input
+                        className="lastfm-input"
+                        type="password"
+                        placeholder="Last.fm Password (never stored)"
+                        value={lfmPassword}
+                        onChange={(e) => setLfmPassword(e.target.value)}
+                      />
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                      <button
+                        type="submit"
+                        className="pill-btn primary"
+                        disabled={
+                          lfmBusy ||
+                          !hasLfmKey ||
+                          !lfmUsername.trim() ||
+                          !lfmPassword
+                        }
+                      >
+                        Sign In
+                      </button>
+                      <span className="track-sub">Only the session token is saved; your password is never stored.</span>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {lfmMsg && (
+              <div className={`lastfm-status-msg ${lfmMsg.isError ? "error" : ""}`}>
+                {lfmMsg.text}
+              </div>
             )}
           </div>
         ) : (
@@ -2030,7 +2114,7 @@ export function SettingsView({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Info size={18} color="var(--accent)" />
             <span>About &amp; Updates — Symphotific</span>
-            <span className="badge accent">v0.4.7</span>
+            <span className="badge accent">v0.4.8</span>
             {updateInfo && (
               <span className={`badge ${updateInfo.updateAvailable ? "hires" : "lossless"}`}>
                 {updateInfo.updateAvailable

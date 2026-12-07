@@ -801,6 +801,18 @@ fn lastfm_get_status() -> LastFmStatus {
 }
 
 #[tauri::command]
+async fn lastfm_web_login(
+    api_key: Option<String>,
+    api_secret: Option<String>,
+) -> Result<LastFmStatus, String> {
+    lastfm::web_login(
+        api_key.as_deref().unwrap_or(""),
+        api_secret.as_deref().unwrap_or(""),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn lastfm_start_browser_auth(
     api_key: String,
     api_secret: String,
@@ -971,6 +983,12 @@ fn connect_get_state(state: State<AppState>) -> ConnectStatePayload {
 
 #[tauri::command]
 fn connect_update_local_snapshot(meta: LocalTrackMetaUpdate, state: State<AppState>) {
+    state.mpris.set_track_meta(
+        meta.path.clone(),
+        meta.title.clone(),
+        meta.artist.clone(),
+        meta.album.clone(),
+    );
     state.connect.update_local_meta(meta);
 }
 
@@ -1014,6 +1032,7 @@ fn discord_get_status(state: State<AppState>) -> DiscordRpcStatus {
 
 #[tauri::command]
 fn discord_update_track_meta(meta: DiscordTrackMetaUpdate, state: State<AppState>) {
+    state.mpris.set_artwork_url(meta.spotify_art_url.clone());
     state.discord.update_track_meta(meta);
 }
 
@@ -1250,6 +1269,7 @@ pub fn run() {
             get_playback_state,
             set_mpris_playback_options,
             lastfm_get_status,
+            lastfm_web_login,
             lastfm_start_browser_auth,
             lastfm_complete_browser_auth,
             lastfm_login_mobile,

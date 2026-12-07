@@ -77,6 +77,8 @@ jobs:
       - name: Build Tauri bundle
         env:
           NO_STRIP: "true"
+          SYMPHOTIFIC_LASTFM_API_KEY: ${{ secrets.SYMPHOTIFIC_LASTFM_API_KEY }}
+          SYMPHOTIFIC_LASTFM_API_SECRET: ${{ secrets.SYMPHOTIFIC_LASTFM_API_SECRET }}
         run: npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Collect installers

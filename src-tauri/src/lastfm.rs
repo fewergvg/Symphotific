@@ -2,9 +2,109 @@ use crate::library;
 use crate::models::{LastFmAuthToken, LastFmStatus};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 const LASTFM_ENDPOINT: &str = "https://ws.audioscrobbler.com/2.0/";
+
+fn builtin_app_credentials() -> Option<(String, String)> {
+    let env_key = std::env::var("SYMPHOTIFIC_LASTFM_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_sec = std::env::var("SYMPHOTIFIC_LASTFM_API_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let (Some(k), Some(s)) = (env_key, env_sec) {
+        return Some((k, s));
+    }
+
+    let baked_key = option_env!("SYMPHOTIFIC_LASTFM_API_KEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let baked_sec = option_env!("SYMPHOTIFIC_LASTFM_API_SECRET")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(k), Some(s)) = (baked_key, baked_sec) {
+        return Some((k.to_string(), s.to_string()));
+    }
+
+    None
+}
+
+pub fn has_builtin_app_key() -> bool {
+    builtin_app_credentials().is_some()
+}
+
+pub fn resolve_api_credentials(
+    override_key: &str,
+    override_secret: &str,
+    settings: &crate::models::AppSettings,
+) -> Option<(String, String, bool)> {
+    let ok = override_key.trim();
+    let os = override_secret.trim();
+    if !ok.is_empty() && !os.is_empty() {
+        return Some((ok.to_string(), os.to_string(), true));
+    }
+    let sk = settings.lastfm.api_key.trim();
+    let ss = settings.lastfm.api_secret.trim();
+    if !sk.is_empty() && !ss.is_empty() {
+        return Some((sk.to_string(), ss.to_string(), true));
+    }
+    builtin_app_credentials().map(|(k, s)| (k, s, false))
+}
+
+fn pct_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn parse_lastfm_callback_token(http_request: &str) -> Option<String> {
+    let first_line = http_request.lines().next()?;
+    let target = first_line.split_whitespace().nth(1)?;
+    let (path, query) = target.split_once('?')?;
+    if !path.starts_with("/lastfm-callback") {
+        return None;
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" {
+                let decoded = pct_decode(v).trim().to_string();
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
 
 // ---------- RFC 1321 MD5 (Pure Rust) ----------
 
@@ -108,7 +208,7 @@ pub fn sign_params(params: &BTreeMap<String, String>, api_secret: &str) -> Strin
 
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.7 (https://github.com/fewergvg/Symphotific)")
+        .user_agent("Symphotific/0.4.8 (https://github.com/fewergvg/Symphotific)")
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| e.to_string())
@@ -236,30 +336,104 @@ async fn parse_lastfm_response(resp: reqwest::Response) -> Result<Value, LastFmA
 
 pub fn get_status() -> LastFmStatus {
     let settings = library::load_app_settings();
+    let has_builtin = has_builtin_app_key();
+    let has_keys = resolve_api_credentials("", "", &settings).is_some();
     let connected = settings
         .lastfm
         .session_key
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
-        && !settings.lastfm.api_key.trim().is_empty()
-        && !settings.lastfm.api_secret.trim().is_empty();
+        && has_keys;
 
     LastFmStatus {
         connected,
         username: settings.lastfm.username,
         pending_scrobbles: library::count_pending_scrobbles(),
+        has_builtin_key: has_builtin,
     }
+}
+
+pub async fn web_login(api_key: &str, api_secret: &str) -> Result<LastFmStatus, String> {
+    let settings = library::load_app_settings();
+    let Some((key, secret, is_custom)) = resolve_api_credentials(api_key, api_secret, &settings)
+    else {
+        return Err(
+            "No Last.fm API Key configured. Expand 'Advanced: Custom API Key' to paste a free key from last.fm/api/account/create (syncs across all devices via Google Drive), or set SYMPHOTIFIC_LASTFM_API_KEY / _SECRET when building."
+                .to_string(),
+        );
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed starting local Last.fm callback server: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+    let callback_url = format!("http://127.0.0.1:{}/lastfm-callback", port);
+    let mut encoded_cb = String::new();
+    push_pct_encoded(&mut encoded_cb, &callback_url);
+
+    let auth_url = format!(
+        "https://www.last.fm/api/auth/?api_key={}&cb={}",
+        key, encoded_cb
+    );
+    let _ = crate::platform::open_in_browser_or_shell(&auth_url);
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let token = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Timed out waiting for Last.fm authorization in browser (180s).".to_string());
+        }
+        let (mut socket, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| "Timed out waiting for Last.fm authorization in browser (180s).".to_string())?
+            .map_err(|e| format!("Last.fm callback accept failed: {}", e))?;
+
+        let mut buf = vec![0u8; 8192];
+        let n = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buf))
+            .await
+            .map_err(|_| "Timed out reading Last.fm browser callback.".to_string())?
+            .map_err(|e| e.to_string())?;
+        let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+
+        if let Some(tok) = parse_lastfm_callback_token(&req_str) {
+            let html = r#"<!doctype html><html><body style="font-family:system-ui,sans-serif;background:#111;color:#f5f5f5;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;max-width:420px;padding:28px;border-radius:16px;background:#1b1b22;border:1px solid #2e2e3a"><h2>Connected to Last.fm</h2><p style="color:#b8b8c6">Symphotific received your session token. You can close this tab and return to the app.</p></div></body></html>"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            break tok;
+        } else {
+            let empty_resp =
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(empty_resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("method".to_string(), "auth.getSession".to_string());
+    params.insert("api_key".to_string(), key.clone());
+    params.insert("token".to_string(), token);
+
+    let res = call_get(params, &secret).await.map_err(|e| e.message)?;
+    persist_session_response(&key, &secret, is_custom, &res)
 }
 
 pub async fn start_browser_auth(
     api_key: &str,
     api_secret: &str,
 ) -> Result<LastFmAuthToken, String> {
-    let key = api_key.trim().to_string();
-    let secret = api_secret.trim().to_string();
-    if key.is_empty() || secret.is_empty() {
+    let settings = library::load_app_settings();
+    let Some((key, secret, is_custom)) = resolve_api_credentials(api_key, api_secret, &settings)
+    else {
         return Err("Last.fm API Key and API Secret are required".to_string());
-    }
+    };
 
     let mut params = BTreeMap::new();
     params.insert("method".to_string(), "auth.getToken".to_string());
@@ -273,10 +447,12 @@ pub async fn start_browser_auth(
         .ok_or_else(|| "Last.fm did not return an auth token".to_string())?
         .to_string();
 
-    let mut settings = library::load_app_settings();
-    settings.lastfm.api_key = key.clone();
-    settings.lastfm.api_secret = secret;
-    let _ = library::save_app_settings(&settings);
+    if is_custom {
+        let mut updated = library::load_app_settings();
+        updated.lastfm.api_key = key.clone();
+        updated.lastfm.api_secret = secret;
+        let _ = library::save_app_settings(&updated);
+    }
 
     let auth_url = format!(
         "https://www.last.fm/api/auth/?api_key={}&token={}",
@@ -292,11 +468,14 @@ pub async fn complete_browser_auth(
     api_secret: &str,
     token: &str,
 ) -> Result<LastFmStatus, String> {
-    let key = api_key.trim().to_string();
-    let secret = api_secret.trim().to_string();
+    let settings = library::load_app_settings();
+    let Some((key, secret, is_custom)) = resolve_api_credentials(api_key, api_secret, &settings)
+    else {
+        return Err("API Key and API Secret are required".to_string());
+    };
     let tok = token.trim().to_string();
-    if key.is_empty() || secret.is_empty() || tok.is_empty() {
-        return Err("API Key, API Secret, and auth token are required".to_string());
+    if tok.is_empty() {
+        return Err("Last.fm auth token is required".to_string());
     }
 
     let mut params = BTreeMap::new();
@@ -305,7 +484,7 @@ pub async fn complete_browser_auth(
     params.insert("token".to_string(), tok);
 
     let res = call_get(params, &secret).await.map_err(|e| e.message)?;
-    persist_session_response(&key, &secret, &res)
+    persist_session_response(&key, &secret, is_custom, &res)
 }
 
 pub async fn login_mobile_session(
@@ -314,11 +493,14 @@ pub async fn login_mobile_session(
     username: &str,
     password: &str,
 ) -> Result<LastFmStatus, String> {
-    let key = api_key.trim().to_string();
-    let secret = api_secret.trim().to_string();
+    let settings = library::load_app_settings();
+    let Some((key, secret, is_custom)) = resolve_api_credentials(api_key, api_secret, &settings)
+    else {
+        return Err("API Key and API Secret are required".to_string());
+    };
     let user = username.trim().to_string();
-    if key.is_empty() || secret.is_empty() || user.is_empty() || password.is_empty() {
-        return Err("API Key, API Secret, Username, and Password are all required".to_string());
+    if user.is_empty() || password.is_empty() {
+        return Err("Last.fm Username and Password are required".to_string());
     }
 
     let mut params = BTreeMap::new();
@@ -328,12 +510,13 @@ pub async fn login_mobile_session(
     params.insert("password".to_string(), password.to_string());
 
     let res = call_post(params, &secret).await.map_err(|e| e.message)?;
-    persist_session_response(&key, &secret, &res)
+    persist_session_response(&key, &secret, is_custom, &res)
 }
 
 fn persist_session_response(
     api_key: &str,
     api_secret: &str,
+    is_custom: bool,
     res: &Value,
 ) -> Result<LastFmStatus, String> {
     let session = res
@@ -352,11 +535,14 @@ fn persist_session_response(
 
     let mut settings = library::load_app_settings();
     settings.lastfm.enabled = true;
-    settings.lastfm.api_key = api_key.to_string();
-    settings.lastfm.api_secret = api_secret.to_string();
+    if is_custom {
+        settings.lastfm.api_key = api_key.to_string();
+        settings.lastfm.api_secret = api_secret.to_string();
+    }
     settings.lastfm.session_key = Some(sk);
     settings.lastfm.username = name;
     library::save_app_settings(&settings)?;
+    library::touch_profile_updated_at();
 
     Ok(get_status())
 }
@@ -366,6 +552,7 @@ pub fn disconnect() -> Result<LastFmStatus, String> {
     settings.lastfm.session_key = None;
     settings.lastfm.username = None;
     library::save_app_settings(&settings)?;
+    library::touch_profile_updated_at();
     Ok(get_status())
 }
 
@@ -373,13 +560,12 @@ fn active_credentials(settings: &crate::models::AppSettings) -> Option<(String, 
     if !settings.lastfm.enabled {
         return None;
     }
-    let key = settings.lastfm.api_key.trim();
-    let secret = settings.lastfm.api_secret.trim();
+    let (key, secret, _) = resolve_api_credentials("", "", settings)?;
     let sk = settings.lastfm.session_key.as_deref()?.trim();
-    if key.is_empty() || secret.is_empty() || sk.is_empty() {
+    if sk.is_empty() {
         return None;
     }
-    Some((key.to_string(), secret.to_string(), sk.to_string()))
+    Some((key, secret, sk.to_string()))
 }
 
 pub async fn update_now_playing(
@@ -572,5 +758,29 @@ mod tests {
         let expected_raw = "api_keymykey123artistVaundymethodtrack.updateNowPlayingtrack怪獣の花唄secret456";
         assert_eq!(sig, md5_hex(expected_raw.as_bytes()));
         assert_eq!(sig.len(), 32);
+    }
+
+    #[test]
+    fn parses_lastfm_web_callback_token_from_http_request() {
+        let req = "GET /lastfm-callback?token=abc%5F123+xyz HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n";
+        assert_eq!(
+            parse_lastfm_callback_token(req).as_deref(),
+            Some("abc_123 xyz")
+        );
+        let favicon = "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n";
+        assert_eq!(parse_lastfm_callback_token(favicon), None);
+    }
+
+    #[test]
+    fn resolves_lastfm_credentials_with_override_and_settings_fallback() {
+        let mut settings = crate::models::AppSettings::default();
+        settings.lastfm.api_key = "saved-key".to_string();
+        settings.lastfm.api_secret = "saved-sec".to_string();
+
+        let (k1, s1, c1) = resolve_api_credentials("over-k", "over-s", &settings).unwrap();
+        assert_eq!((k1.as_str(), s1.as_str(), c1), ("over-k", "over-s", true));
+
+        let (k2, s2, c2) = resolve_api_credentials("", "", &settings).unwrap();
+        assert_eq!((k2.as_str(), s2.as_str(), c2), ("saved-key", "saved-sec", true));
     }
 }

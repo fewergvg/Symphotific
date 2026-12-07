@@ -1,7 +1,108 @@
+#[derive(Clone, Default)]
+pub struct TrackMetaOverride {
+    pub path: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub artwork_url: Option<String>,
+}
+
+pub fn file_path_to_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len() + 16);
+    out.push_str("file://");
+    if !normalized.starts_with('/') {
+        out.push('/');
+    }
+    for &b in normalized.as_bytes() {
+        let is_safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~' | b':');
+        if is_safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn lookup_track_for_media(path: &str) -> Option<crate::models::Track> {
+    crate::library::get_track_by_path(path).or_else(|| {
+        std::path::Path::new(path)
+            .is_file()
+            .then(|| crate::library::probe_audio_file_as_track(std::path::Path::new(path), None))
+    })
+}
+
+pub fn resolve_display_metadata(
+    track: Option<&crate::models::Track>,
+    meta_override: &TrackMetaOverride,
+    fallback_path: Option<&str>,
+) -> (String, String, String, Option<String>) {
+    let matches_override = match (fallback_path, meta_override.path.as_deref()) {
+        (Some(p), Some(op)) => p == op,
+        (_, None) => !meta_override.title.trim().is_empty(),
+        _ => false,
+    };
+
+    let raw_title = track
+        .map(|t| t.title.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            matches_override
+                .then(|| meta_override.title.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            fallback_path.and_then(|p| {
+                std::path::Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_else(|| "Unknown Track".to_string());
+
+    let raw_artist = track
+        .map(|t| t.artist.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            matches_override
+                .then(|| meta_override.artist.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "Unknown Artist".to_string());
+
+    let raw_album = track
+        .map(|t| t.album.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            matches_override
+                .then(|| meta_override.album.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    let cover_uri = track
+        .and_then(|t| t.cover_path.as_deref())
+        .filter(|p| !p.trim().is_empty() && std::path::Path::new(p).exists())
+        .map(file_path_to_uri)
+        .or_else(|| {
+            meta_override
+                .artwork_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .map(str::to_string)
+        });
+
+    (raw_title, raw_artist, raw_album, cover_uri)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
+use super::{file_path_to_uri, lookup_track_for_media, resolve_display_metadata, TrackMetaOverride};
 use crate::audio::AudioEngine;
-use crate::library;
 use crate::models::Track;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -29,6 +130,7 @@ struct MprisInner {
     tx: Mutex<Option<UnboundedSender<MprisEvent>>>,
     shuffle: AtomicBool,
     loop_status: Mutex<String>,
+    meta_override: Mutex<TrackMetaOverride>,
 }
 
 #[derive(Clone)]
@@ -43,8 +145,34 @@ impl MprisHandle {
                 tx: Mutex::new(None),
                 shuffle: AtomicBool::new(false),
                 loop_status: Mutex::new("None".to_string()),
+                meta_override: Mutex::new(TrackMetaOverride::default()),
             }),
         }
+    }
+
+    pub fn set_track_meta(
+        &self,
+        path: Option<String>,
+        title: String,
+        artist: String,
+        album: String,
+    ) {
+        {
+            let mut m = self.inner.meta_override.lock();
+            m.path = path;
+            m.title = title;
+            m.artist = artist;
+            m.album = album;
+        }
+        self.notify_state_changed();
+    }
+
+    pub fn set_artwork_url(&self, artwork_url: Option<String>) {
+        {
+            let mut m = self.inner.meta_override.lock();
+            m.artwork_url = artwork_url;
+        }
+        self.notify_state_changed();
     }
 
     pub fn notify_state_changed(&self) {
@@ -174,11 +302,13 @@ impl MprisHandle {
                             cached_track_path = active_path.clone();
                         }
 
+                        let ov = inner.meta_override.lock().clone();
                         let new_meta = if new_status == "Stopped" {
                             HashMap::new()
                         } else {
-                            build_mpris_metadata(
+                            build_mpris_metadata_with_override(
                                 cached_track.as_ref(),
+                                Some(&ov),
                                 active_path.as_deref(),
                                 st.duration_ms,
                             )
@@ -202,6 +332,10 @@ impl MprisHandle {
                         let new_shuffle = inner.shuffle.load(Ordering::Relaxed);
                         let new_loop = inner.loop_status.lock().clone();
 
+                        let meta_title_key = cached_track
+                            .as_ref()
+                            .map(|t| t.title.clone())
+                            .or_else(|| (!ov.title.trim().is_empty()).then(|| ov.title.clone()));
                         let (
                             status_changed,
                             meta_changed,
@@ -212,7 +346,7 @@ impl MprisHandle {
                         ) = {
                             let mut c = cache.lock();
                             let s_chg = c.playback_status != new_status;
-                            let m_chg = c.metadata_key != (active_path.clone(), st.duration_ms, cached_track.as_ref().map(|t| t.title.clone()))
+                            let m_chg = c.metadata_key != (active_path.clone(), st.duration_ms, meta_title_key.clone())
                                 || c.playback_status == "Stopped" && new_status != "Stopped"
                                 || c.playback_status != "Stopped" && new_status == "Stopped";
                             let v_chg = (c.volume - new_volume).abs() > 0.001;
@@ -228,7 +362,7 @@ impl MprisHandle {
                                 c.metadata_key = (
                                     active_path,
                                     st.duration_ms,
-                                    cached_track.as_ref().map(|t| t.title.clone()),
+                                    meta_title_key,
                                 );
                                 c.current_track_id = new_track_id;
                             }
@@ -304,11 +438,7 @@ struct MprisPlayerCache {
 }
 
 fn lookup_track_for_mpris(path: &str) -> Option<Track> {
-    library::get_track_by_path(path).or_else(|| {
-        Path::new(path)
-            .is_file()
-            .then(|| library::probe_audio_file_as_track(Path::new(path), None))
-    })
+    lookup_track_for_media(path)
 }
 
 fn build_initial_cache(audio: &AudioEngine, inner: &MprisInner) -> MprisPlayerCache {
@@ -360,23 +490,9 @@ pub fn make_track_object_path(path: &str) -> String {
     format!("/org/archivetune/track/{}", hex)
 }
 
-pub fn file_path_to_uri(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 16);
-    out.push_str("file://");
-    for &b in path.as_bytes() {
-        let is_safe = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~');
-        if is_safe {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
-pub fn build_mpris_metadata(
+pub fn build_mpris_metadata_with_override(
     track: Option<&Track>,
+    meta_override: Option<&TrackMetaOverride>,
     fallback_path: Option<&str>,
     fallback_duration_ms: u64,
 ) -> HashMap<String, OwnedValue> {
@@ -461,17 +577,30 @@ pub fn build_mpris_metadata(
             }
         }
     } else {
-        let filename_title = Path::new(effective_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown Track");
-        map.insert(
-            "xesam:title".to_string(),
-            OwnedValue::from(Str::from(filename_title)),
-        );
+        let ov = meta_override.cloned().unwrap_or_default();
+        let (title, artist, album, cover_uri) =
+            resolve_display_metadata(None, &ov, Some(effective_path));
+        map.insert("xesam:title".to_string(), OwnedValue::from(Str::from(title)));
+        if let Ok(v) = OwnedValue::try_from(Value::from(vec![artist])) {
+            map.insert("xesam:artist".to_string(), v);
+        }
+        if !album.is_empty() {
+            map.insert("xesam:album".to_string(), OwnedValue::from(Str::from(album)));
+        }
+        if let Some(art) = cover_uri {
+            map.insert("mpris:artUrl".to_string(), OwnedValue::from(Str::from(art)));
+        }
     }
 
     map
+}
+
+pub fn build_mpris_metadata(
+    track: Option<&Track>,
+    fallback_path: Option<&str>,
+    fallback_duration_ms: u64,
+) -> HashMap<String, OwnedValue> {
+    build_mpris_metadata_with_override(track, None, fallback_path, fallback_duration_ms)
 }
 
 struct MprisRoot {
@@ -906,29 +1035,328 @@ pub use imp::*;
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
+    use super::{lookup_track_for_media, resolve_display_metadata, TrackMetaOverride};
     use crate::audio::AudioEngine;
+    use parking_lot::Mutex;
+    use souvlaki::{
+        MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition,
+        PlatformConfig, SeekDirection,
+    };
     use std::sync::Arc;
-    use tauri::AppHandle;
+    use std::time::Duration;
+    use tauri::{AppHandle, Emitter, Manager};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+    #[derive(Debug)]
+    enum OsMediaEvent {
+        Sync,
+        Seeked(u64),
+        Shutdown,
+    }
+
+    struct OsMediaInner {
+        tx: Mutex<Option<UnboundedSender<OsMediaEvent>>>,
+        meta_override: Mutex<TrackMetaOverride>,
+    }
 
     #[derive(Clone)]
-    pub struct MprisHandle;
+    pub struct MprisHandle {
+        inner: Arc<OsMediaInner>,
+    }
 
     impl MprisHandle {
         pub fn new() -> Self {
-            Self
+            Self {
+                inner: Arc::new(OsMediaInner {
+                    tx: Mutex::new(None),
+                    meta_override: Mutex::new(TrackMetaOverride::default()),
+                }),
+            }
         }
 
-        pub fn notify_state_changed(&self) {}
+        pub fn notify_state_changed(&self) {
+            if let Some(tx) = self.inner.tx.lock().as_ref() {
+                let _ = tx.send(OsMediaEvent::Sync);
+            }
+        }
 
-        pub fn notify_seeked(&self, _position_ms: u64) {}
+        pub fn notify_seeked(&self, position_ms: u64) {
+            if let Some(tx) = self.inner.tx.lock().as_ref() {
+                let _ = tx.send(OsMediaEvent::Seeked(position_ms));
+            }
+        }
 
         pub fn set_playback_options(&self, _shuffle: bool, _repeat_mode: &str) {}
 
-        pub fn shutdown(&self) {}
+        pub fn set_track_meta(
+            &self,
+            path: Option<String>,
+            title: String,
+            artist: String,
+            album: String,
+        ) {
+            {
+                let mut m = self.inner.meta_override.lock();
+                m.path = path;
+                m.title = title;
+                m.artist = artist;
+                m.album = album;
+            }
+            self.notify_state_changed();
+        }
 
-        pub fn start(&self, _audio: Arc<AudioEngine>, _app: AppHandle) {}
+        pub fn set_artwork_url(&self, artwork_url: Option<String>) {
+            {
+                let mut m = self.inner.meta_override.lock();
+                m.artwork_url = artwork_url;
+            }
+            self.notify_state_changed();
+        }
+
+        pub fn shutdown(&self) {
+            if let Some(tx) = self.inner.tx.lock().take() {
+                let _ = tx.send(OsMediaEvent::Shutdown);
+            }
+        }
+
+        pub fn start(&self, audio: Arc<AudioEngine>, app: AppHandle) {
+            #[cfg(target_os = "windows")]
+            let hwnd = {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                app.get_webview_window("main")
+                    .and_then(|win| win.window_handle().ok())
+                    .and_then(|wh| match wh.as_raw() {
+                        RawWindowHandle::Win32(h) => {
+                            Some(h.hwnd.get() as *mut std::ffi::c_void)
+                        }
+                        _ => None,
+                    })
+            };
+
+            #[cfg(not(target_os = "windows"))]
+            let hwnd = None;
+
+            let config = PlatformConfig {
+                dbus_name: "symphotific",
+                display_name: "Symphotific",
+                hwnd,
+            };
+
+            let mut controls = match MediaControls::new(config) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Symphotific OS media controls unavailable: {:?}", e);
+                    return;
+                }
+            };
+
+            let audio_cb = audio.clone();
+            let app_cb = app.clone();
+            if let Err(e) = controls.attach(move |event: MediaControlEvent| match event {
+                MediaControlEvent::Play => {
+                    let st = audio_cb.state.lock().clone();
+                    if st.paused || !st.playing {
+                        if audio_cb.has_loaded_track() && st.paused {
+                            let _ = audio_cb.toggle_pause();
+                        } else {
+                            let _ = app_cb.emit("mpris-play", ());
+                        }
+                    }
+                }
+                MediaControlEvent::Pause => {
+                    let st = audio_cb.state.lock().clone();
+                    if st.playing && !st.paused {
+                        let _ = audio_cb.toggle_pause();
+                    }
+                }
+                MediaControlEvent::Toggle => {
+                    if audio_cb.has_loaded_track() {
+                        let _ = audio_cb.toggle_pause();
+                    } else {
+                        let _ = app_cb.emit("mpris-play", ());
+                    }
+                }
+                MediaControlEvent::Next => {
+                    let _ = app_cb.emit("mpris-next", ());
+                }
+                MediaControlEvent::Previous => {
+                    let _ = app_cb.emit("mpris-prev", ());
+                }
+                MediaControlEvent::Stop => {
+                    let _ = audio_cb.stop();
+                }
+                MediaControlEvent::SetPosition(MediaPosition(dur)) => {
+                    let _ = audio_cb.seek_to(dur.as_millis() as u64);
+                }
+                MediaControlEvent::Seek(dir) => {
+                    let st = audio_cb.state.lock().clone();
+                    let step_ms = 5_000i64;
+                    let cur = st.position_ms as i64;
+                    let next = match dir {
+                        SeekDirection::Forward => cur.saturating_add(step_ms),
+                        SeekDirection::Backward => (cur - step_ms).max(0),
+                    };
+                    let _ = audio_cb.seek_to(next as u64);
+                }
+                MediaControlEvent::SeekBy(dir, dur) => {
+                    let st = audio_cb.state.lock().clone();
+                    let step_ms = dur.as_millis() as i64;
+                    let cur = st.position_ms as i64;
+                    let next = match dir {
+                        SeekDirection::Forward => cur.saturating_add(step_ms),
+                        SeekDirection::Backward => (cur - step_ms).max(0),
+                    };
+                    let _ = audio_cb.seek_to(next as u64);
+                }
+                MediaControlEvent::Raise => {
+                    if let Some(win) = app_cb.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+                MediaControlEvent::Quit => {
+                    app_cb.exit(0);
+                }
+                _ => {}
+            }) {
+                eprintln!("Symphotific OS media controls attach failed: {:?}", e);
+                return;
+            }
+
+            let inner = self.inner.clone();
+            let (tx, mut rx) = unbounded_channel::<OsMediaEvent>();
+            *inner.tx.lock() = Some(tx);
+
+            tauri::async_runtime::spawn(async move {
+                let mut last_meta_key: Option<(Option<String>, u64, String, String, Option<String>)> =
+                    None;
+                let mut last_state_key: Option<(bool, bool)> = None;
+
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        OsMediaEvent::Shutdown => {
+                            let _ = controls.set_playback(MediaPlayback::Stopped);
+                            break;
+                        }
+                        OsMediaEvent::Seeked(pos_ms) => {
+                            let st = audio.state.lock().clone();
+                            let playback = if !st.playing {
+                                MediaPlayback::Stopped
+                            } else if st.paused {
+                                MediaPlayback::Paused {
+                                    progress: Some(MediaPosition(Duration::from_millis(pos_ms))),
+                                }
+                            } else {
+                                MediaPlayback::Playing {
+                                    progress: Some(MediaPosition(Duration::from_millis(pos_ms))),
+                                }
+                            };
+                            let _ = controls.set_playback(playback);
+                        }
+                        OsMediaEvent::Sync => {
+                            let st = audio.state.lock().clone();
+                            let active = st.playing || st.current_path.is_some();
+                            if !active {
+                                if last_meta_key.is_some() {
+                                    let _ = controls.set_metadata(MediaMetadata::default());
+                                    last_meta_key = None;
+                                }
+                                if last_state_key != Some((false, false)) {
+                                    let _ = controls.set_playback(MediaPlayback::Stopped);
+                                    last_state_key = Some((false, false));
+                                }
+                                continue;
+                            }
+
+                            let track = st.current_path.as_deref().and_then(lookup_track_for_media);
+                            let ov = inner.meta_override.lock().clone();
+                            let (title, artist, album, cover_uri) = resolve_display_metadata(
+                                track.as_ref(),
+                                &ov,
+                                st.current_path.as_deref(),
+                            );
+                            let duration_ms = track
+                                .as_ref()
+                                .map(|t| t.duration_ms)
+                                .filter(|&d| d > 0)
+                                .unwrap_or(st.duration_ms);
+
+                            let meta_key = (
+                                st.current_path.clone(),
+                                duration_ms,
+                                title.clone(),
+                                artist.clone(),
+                                cover_uri.clone(),
+                            );
+                            if last_meta_key.as_ref() != Some(&meta_key) {
+                                let duration =
+                                    (duration_ms > 0).then(|| Duration::from_millis(duration_ms));
+                                let _ = controls.set_metadata(MediaMetadata {
+                                    title: Some(title.as_str()),
+                                    album: (!album.is_empty()).then_some(album.as_str()),
+                                    artist: Some(artist.as_str()),
+                                    cover_url: cover_uri.as_deref(),
+                                    duration,
+                                });
+                                last_meta_key = Some(meta_key);
+                            }
+
+                            let state_key = (st.playing, st.paused);
+                            if last_state_key != Some(state_key) {
+                                let progress =
+                                    Some(MediaPosition(Duration::from_millis(st.position_ms)));
+                                let playback = if !st.playing {
+                                    MediaPlayback::Stopped
+                                } else if st.paused {
+                                    MediaPlayback::Paused { progress }
+                                } else {
+                                    MediaPlayback::Playing { progress }
+                                };
+                                let _ = controls.set_playback(playback);
+                                last_state_key = Some(state_key);
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 pub use imp::*;
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_windows_and_unix_paths_as_file_uris() {
+        assert_eq!(
+            file_path_to_uri("/home/user/Music/Song #1.flac"),
+            "file:///home/user/Music/Song%20%231.flac"
+        );
+        assert_eq!(
+            file_path_to_uri("C:\\Music\\Cover Art.png"),
+            "file:///C:/Music/Cover%20Art.png"
+        );
+    }
+
+    #[test]
+    fn resolves_drive_track_metadata_override_for_os_media() {
+        let ov = TrackMetaOverride {
+            path: Some("/cache/gdrive/track1.flac".to_string()),
+            title: "Be Alright".to_string(),
+            artist: "Dean Lewis".to_string(),
+            album: "A Place We Knew".to_string(),
+            artwork_url: Some("https://example.com/art.jpg".to_string()),
+        };
+        let (title, artist, album, art) =
+            resolve_display_metadata(None, &ov, Some("/cache/gdrive/track1.flac"));
+        assert_eq!(title, "Be Alright");
+        assert_eq!(artist, "Dean Lewis");
+        assert_eq!(album, "A Place We Knew");
+        assert_eq!(art.as_deref(), Some("https://example.com/art.jpg"));
+    }
+}

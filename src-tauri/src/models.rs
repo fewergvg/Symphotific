@@ -301,6 +301,8 @@ pub struct LastFmStatus {
     pub connected: bool,
     pub username: Option<String>,
     pub pending_scrobbles: u32,
+    #[serde(default)]
+    pub has_builtin_key: bool,
 }
 
 fn default_gemini_model() -> String {

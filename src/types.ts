@@ -205,6 +205,7 @@ export interface LastFmStatus {
   connected: boolean;
   username: string | null;
   pendingScrobbles: number;
+  hasBuiltinKey?: boolean;
 }
 
 export interface GeminiLyricsSettings {
