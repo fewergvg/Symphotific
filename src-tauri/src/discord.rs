@@ -581,7 +581,7 @@ async fn lookup_itunes_artwork(title: &str, artist: &str) -> Option<String> {
         t.to_string()
     };
     let client = reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.8 (https://github.com/fewergvg/Symphotific)")
+        .user_agent("Symphotific/0.4.9 (https://github.com/fewergvg/Symphotific)")
         .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
