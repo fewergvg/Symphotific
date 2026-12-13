@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.Button
@@ -191,7 +192,48 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Google Account & Cloud Sync Card
+        // 2. Playback Behavior Card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(ext.surfaceElevated)
+                .border(0.75.dp, ext.cardBorder, cardShape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.Shuffle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Playback", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(
+                        text = if (settings.alwaysShuffle) "Always Shuffle is active" else "Default sequential queue order",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            SettingsSwitchRow(
+                label = "Always Shuffle",
+                checked = settings.alwaysShuffle,
+                onCheckedChange = { onUpdateSettings(settings.copy(alwaysShuffle = it)) },
+            )
+            Text(
+                "Keep shuffle mode always enabled across playlists, library, and Google Drive playback (synced across devices).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        // 3. Google Account & Cloud Sync Card
         Column(
             modifier = Modifier
                 .fillMaxWidth()

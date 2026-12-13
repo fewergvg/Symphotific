@@ -62,6 +62,7 @@ class SettingsStore(context: Context) {
 
         return AppSettings(
             theme = theme,
+            alwaysShuffle = prefs.getBoolean("always_shuffle", false),
             usbBitPerfect = prefs.getBoolean("usb_bit_perfect", true),
             geminiEnabled = prefs.getBoolean("gemini_enabled", true),
             geminiApiKey = prefs.getString("gemini_api_key", "") ?: "",
@@ -126,6 +127,7 @@ class SettingsStore(context: Context) {
     fun saveSettings(s: AppSettings) {
         prefs.edit()
             .putString("theme", s.theme.name)
+            .putBoolean("always_shuffle", s.alwaysShuffle)
             .putBoolean("usb_bit_perfect", s.usbBitPerfect)
             .putBoolean("gemini_enabled", s.geminiEnabled)
             .putString("gemini_api_key", s.geminiApiKey)

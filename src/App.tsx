@@ -117,6 +117,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   volume: 100,
   replaygainMode: "no",
   gapless: true,
+  alwaysShuffle: false,
   eq: { enabled: false, preset: "Flat", preampDb: 0, bands: Array(10).fill(0) },
   lrclibFallback: true,
   preferWordLyrics: true,
@@ -640,6 +641,10 @@ export default function App() {
   const playFromList = useCallback(
     async (list: Track[], index: number) => {
       if (index < 0 || index >= list.length) return;
+      if (settingsRef.current.alwaysShuffle && !shuffleRef.current) {
+        setShuffle(true);
+        shuffleRef.current = true;
+      }
       setQueue(list);
       setQueueIdx(index);
       setQueueVersion((v) => v + 1);
@@ -728,6 +733,9 @@ export default function App() {
       ]);
       if (!active) return;
       setSettings(loadedSettings);
+      if (loadedSettings.alwaysShuffle) {
+        setShuffle(true);
+      }
       setPlaylists(loadedPlaylists);
       setDevices(devs);
       setPipewire(pw);
@@ -833,7 +841,13 @@ export default function App() {
         }
       });
       const u8 = await listen<boolean>("mpris-shuffle", (e) => {
-        setShuffle(Boolean(e.payload));
+        const requested = Boolean(e.payload);
+        if (settingsRef.current.alwaysShuffle && !requested) {
+          setShuffle(true);
+          showToast("Always Shuffle is enabled in Settings");
+        } else {
+          setShuffle(requested);
+        }
       });
       const u9 = await listen<string>("mpris-loop-status", (e) => {
         const mapped: RepeatMode =
@@ -850,7 +864,13 @@ export default function App() {
         setConnectState(e.payload);
       });
       const u13 = await listen("connect-toggle-shuffle", () => {
-        setShuffle((s) => !s);
+        setShuffle((s) => {
+          if (settingsRef.current.alwaysShuffle && s) {
+            showToast("Always Shuffle is enabled in Settings");
+            return true;
+          }
+          return !s;
+        });
       });
       const u14 = await listen("connect-cycle-repeat", () => {
         setRepeatMode((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"));
@@ -969,6 +989,13 @@ export default function App() {
       triggerDrivePreload();
     }
   }, [queueVersion, queueIdx, shuffle, repeatMode, settings.gdrive?.preloadCount, gdriveStatus?.connected, triggerDrivePreload]);
+
+  // Enforce Always Shuffle whenever enabled in settings (including cloud sync updates)
+  useEffect(() => {
+    if (settings.alwaysShuffle) {
+      setShuffle(true);
+    }
+  }, [settings.alwaysShuffle]);
 
   // Sync shuffle and repeat mode to MPRIS2 D-Bus properties
   useEffect(() => {
@@ -1276,7 +1303,12 @@ export default function App() {
   };
 
   const handleUpdateSettings = async (next: AppSettings) => {
+    const prevAlwaysShuffle = Boolean(settings.alwaysShuffle);
+    const nextAlwaysShuffle = Boolean(next.alwaysShuffle);
     setSettings(next);
+    if (prevAlwaysShuffle !== nextAlwaysShuffle) {
+      setShuffle(nextAlwaysShuffle);
+    }
     try {
       const saved = await invoke<AppSettings>("save_settings", { settings: next });
       setSettings(saved);
@@ -2004,7 +2036,15 @@ export default function App() {
             onPrev={handlePrev}
             onNext={() => handleNext(false)}
             onSeek={(ms) => invoke("seek_to", { positionMs: ms })}
-            onToggleShuffle={() => setShuffle((s) => !s)}
+            onToggleShuffle={() =>
+              setShuffle((s) => {
+                if (settingsRef.current.alwaysShuffle && s) {
+                  showToast("Always Shuffle is enabled in Settings");
+                  return true;
+                }
+                return !s;
+              })
+            }
             onCycleRepeat={() =>
               setRepeatMode((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"))
             }

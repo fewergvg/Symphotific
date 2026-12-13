@@ -556,4 +556,22 @@ class SymphotificUnitTest {
         )
         assertEquals("sym-oldest", GoogleDriveSyncClient.pickCanonicalBackupFolderId(candidates))
     }
+
+    @Test
+    fun merges_always_shuffle_setting_from_cloud_profile() {
+        val local = dev.fewergvg.symphotific.model.AppSettings(alwaysShuffle = false)
+        val remoteJson = org.json.JSONObject(
+            """
+            {
+              "updatedAt": 1797200000,
+              "settings": {
+                "alwaysShuffle": true
+              }
+            }
+            """.trimIndent()
+        )
+        val (merged, changed) = GoogleDriveSyncClient.mergeRemoteProfileIntoSettings(local, 0L, remoteJson)
+        assertTrue(changed)
+        assertTrue(merged.alwaysShuffle)
+    }
 }

@@ -50,12 +50,13 @@ class PlayerController(
     private val driveClient: GoogleDriveSyncClient,
     private val usbController: UsbBitPerfectController,
     private val usbBitPerfectEnabled: () -> Boolean,
+    private val alwaysShuffleEnabled: () -> Boolean = { false },
     private val gdrivePreloadCount: () -> Int = { 1 },
     private val onDriveCacheUpdated: () -> Unit = {},
     private val onTrackStartedForLog: (Track, UsbAudioStatus) -> Unit,
     private val onError: (String) -> Unit,
 ) {
-    private val _state = MutableStateFlow(PlaybackUiState())
+    private val _state = MutableStateFlow(PlaybackUiState(shuffle = alwaysShuffleEnabled()))
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
     private var controller: MediaController? = null
@@ -123,7 +124,8 @@ class PlayerController(
 
     fun playList(tracks: List<Track>, index: Int) {
         if (index !in tracks.indices) return
-        _state.value = _state.value.copy(queue = tracks, currentIndex = index)
+        val shuffleOn = if (alwaysShuffleEnabled()) true else _state.value.shuffle
+        _state.value = _state.value.copy(queue = tracks, currentIndex = index, shuffle = shuffleOn)
         playCurrentIndex(index)
     }
 
@@ -170,7 +172,16 @@ class PlayerController(
         _state.value = _state.value.copy(positionMs = ms.coerceAtLeast(0L))
     }
 
+    fun applyAlwaysShuffle(enabled: Boolean) {
+        _state.value = _state.value.copy(shuffle = enabled)
+        scheduleDrivePreload()
+    }
+
     fun toggleShuffle() {
+        if (alwaysShuffleEnabled() && _state.value.shuffle) {
+            onError("Always Shuffle is enabled in Settings")
+            return
+        }
         _state.value = _state.value.copy(shuffle = !_state.value.shuffle)
         scheduleDrivePreload()
     }

@@ -458,6 +458,7 @@ export interface AppSettings {
   volume: number;
   replaygainMode: string;
   gapless: boolean;
+  alwaysShuffle?: boolean;
   eq: EqualizerSettings;
   lrclibFallback: boolean;
   preferWordLyrics: boolean;

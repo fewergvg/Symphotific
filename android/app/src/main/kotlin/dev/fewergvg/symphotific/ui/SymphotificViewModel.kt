@@ -165,6 +165,7 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
         driveClient = driveClient,
         usbController = usbController,
         usbBitPerfectEnabled = { _settings.value.usbBitPerfect },
+        alwaysShuffleEnabled = { _settings.value.alwaysShuffle },
         gdrivePreloadCount = { _settings.value.gdrivePreloadCount },
         onDriveCacheUpdated = { _driveStatus.value = driveClient.getStatus() },
         onTrackStartedForLog = { track, usb ->
@@ -191,6 +192,9 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
             _listeningLog.value = db.getListeningLog()
         }
         playerController.refreshUsbStatus()
+        if (_settings.value.alwaysShuffle) {
+            playerController.applyAlwaysShuffle(true)
+        }
 
         // Startup automatic cross-device sync, update check + periodic 5-minute sync loop
         viewModelScope.launch {
@@ -284,9 +288,15 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
         settingsStore.saveSettings(next)
         settingsStore.touchProfileUpdatedAt()
         playerController.refreshUsbStatus()
+        if (_settings.value.alwaysShuffle) {
+            playerController.applyAlwaysShuffle(true)
+        }
         scheduleAutoProfileSync()
         if (prev.gdrivePreloadCount != next.gdrivePreloadCount) {
             playerController.refreshDrivePreload()
+        }
+        if (prev.alwaysShuffle != next.alwaysShuffle) {
+            playerController.applyAlwaysShuffle(next.alwaysShuffle)
         }
         if (prev.canvasEnabled != next.canvasEnabled ||
             prev.spotifyClientId != next.spotifyClientId ||
@@ -309,8 +319,8 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
                 @Suppress("DEPRECATION")
                 ctx.packageManager.getPackageInfo(ctx.packageName, 0)
             }
-            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.9"
-        }.getOrDefault("0.4.9")
+            info.versionName?.takeIf { it.isNotBlank() } ?: "0.4.10"
+        }.getOrDefault("0.4.10")
     }
 
     fun checkForUpdates(silent: Boolean = false) {
@@ -705,6 +715,9 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
     fun onAppResumed() {
         isInForeground = true
         playerController.refreshUsbStatus()
+        if (_settings.value.alwaysShuffle) {
+            playerController.applyAlwaysShuffle(true)
+        }
         val latest = driveClient.getStatus()
         _driveStatus.value = latest
         if (latest.connected && _settings.value.connectEnabled) {
@@ -1080,6 +1093,9 @@ class SymphotificViewModel(application: Application) : AndroidViewModel(applicat
                 if (profileRes != null && (profileRes.pulledSettings || profileRes.pulledPlaylists > 0 || profileRes.pulledIcon)) {
                     val refreshed = settingsStore.loadSettings()
                     _settings.value = refreshed
+                    if (refreshed.alwaysShuffle) {
+                        playerController.applyAlwaysShuffle(true)
+                    }
                     _homeLayout.value = SettingsStore.decodeHomeLayout(refreshed.homeLayoutJson)
                     _playlists.value = withContext(Dispatchers.IO) { db.getPlaylists() }
                     val favs = withContext(Dispatchers.IO) { db.getFavoritePaths() }

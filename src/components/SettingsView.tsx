@@ -40,6 +40,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Shuffle,
   Sparkles,
   Sun,
   Trash2,
@@ -606,6 +607,34 @@ export function SettingsView({
             {pickerMsg}
           </div>
         )}
+      </div>
+
+      {/* Playback Behavior */}
+      <div className="card">
+        <div className="card-heading">
+          <Shuffle size={18} color="var(--accent)" />
+          <span>Playback</span>
+        </div>
+
+        <div className="setting-row" style={{ marginTop: 12 }}>
+          <div style={{ flex: 1 }}>
+            <div className="setting-title">Always Shuffle</div>
+            <div className="setting-desc">
+              Keep shuffle mode always enabled across app launches, playlists, albums, and Google Drive playback (synced across devices).
+            </div>
+          </div>
+          <button
+            className={`m3-switch ${settings.alwaysShuffle ? "on" : ""}`}
+            onClick={() =>
+              onUpdateSettings({
+                ...settings,
+                alwaysShuffle: !settings.alwaysShuffle,
+              })
+            }
+          >
+            <span className="m3-switch-thumb" />
+          </button>
+        </div>
       </div>
 
       {/* Appearance & Material You */}
@@ -2114,7 +2143,7 @@ export function SettingsView({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Info size={18} color="var(--accent)" />
             <span>About &amp; Updates — Symphotific</span>
-            <span className="badge accent">v0.4.9</span>
+            <span className="badge accent">v0.4.10</span>
             {updateInfo && (
               <span className={`badge ${updateInfo.updateAvailable ? "hires" : "lossless"}`}>
                 {updateInfo.updateAvailable

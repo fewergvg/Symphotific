@@ -621,6 +621,8 @@ pub struct AppSettings {
     pub volume: f64,
     pub replaygain_mode: String,
     pub gapless: bool,
+    #[serde(default)]
+    pub always_shuffle: bool,
     pub eq: EqualizerSettings,
     pub lrclib_fallback: bool,
     #[serde(default = "default_true")]
@@ -668,6 +670,7 @@ impl Default for AppSettings {
             volume: 100.0,
             replaygain_mode: "no".to_string(),
             gapless: true,
+            always_shuffle: false,
             eq: EqualizerSettings::default(),
             lrclib_fallback: true,
             prefer_word_lyrics: true,

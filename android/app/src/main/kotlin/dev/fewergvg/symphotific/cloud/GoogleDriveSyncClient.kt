@@ -927,6 +927,7 @@ class GoogleDriveSyncClient(
             put("gdriveAutoSyncLog", settings.gdriveAutoSyncLog)
             put("gdriveMaxCacheMb", settings.gdriveMaxCacheMb)
             put("gdrivePreloadCount", settings.gdrivePreloadCount.coerceIn(0, 10))
+            put("alwaysShuffle", settings.alwaysShuffle)
             if (settings.connectToken.isNotBlank()) {
                 put("connectToken", settings.connectToken.trim())
             }
@@ -1494,7 +1495,7 @@ class GoogleDriveSyncClient(
     }
 
     companion object {
-        private const val USER_AGENT = "Symphotific-Android/0.4.9"
+        private const val USER_AGENT = "Symphotific-Android/0.4.10"
         private const val GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
         private const val DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
@@ -1601,6 +1602,13 @@ class GoogleDriveSyncClient(
                     val pc = rs.optInt("gdrivePreloadCount", next.gdrivePreloadCount).coerceIn(0, 10)
                     if (pc != next.gdrivePreloadCount) {
                         next = next.copy(gdrivePreloadCount = pc)
+                        changed = true
+                    }
+                }
+                if (rs.has("alwaysShuffle")) {
+                    val always = rs.optBoolean("alwaysShuffle", next.alwaysShuffle)
+                    if (always != next.alwaysShuffle) {
+                        next = next.copy(alwaysShuffle = always)
                         changed = true
                     }
                 }

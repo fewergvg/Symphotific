@@ -328,7 +328,7 @@ fn prune_cache_if_needed(max_cache_mb: u64, keep_path: &Path) {
 
 pub(crate) fn drive_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("Symphotific/0.4.9")
+        .user_agent("Symphotific/0.4.10")
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| e.to_string())
@@ -1677,6 +1677,7 @@ pub struct CloudProfileSettings {
     pub gdrive_auto_sync_log: Option<bool>,
     pub gdrive_max_cache_mb: Option<u64>,
     pub gdrive_preload_count: Option<u8>,
+    pub always_shuffle: Option<bool>,
     pub connect_token: Option<String>,
     pub discord: Option<DiscordRpcSettings>,
     pub gemini: Option<GeminiLyricsSettings>,
@@ -1849,6 +1850,12 @@ pub fn merge_cloud_profile_settings(
             let clamped = pc.min(10);
             if next.gdrive.preload_count != clamped {
                 next.gdrive.preload_count = clamped;
+                changed = true;
+            }
+        }
+        if let Some(always_shuffle) = remote.settings.always_shuffle {
+            if next.always_shuffle != always_shuffle {
+                next.always_shuffle = always_shuffle;
                 changed = true;
             }
         }
@@ -2108,6 +2115,7 @@ fn build_cloud_profile_doc(
             gdrive_auto_sync_log: Some(settings.gdrive.auto_backup_log),
             gdrive_max_cache_mb: Some(settings.gdrive.max_cache_mb),
             gdrive_preload_count: Some(settings.gdrive.preload_count.min(10)),
+            always_shuffle: Some(settings.always_shuffle),
             connect_token: (!settings.connect.token.trim().is_empty())
                 .then(|| settings.connect.token.trim().to_string()),
             discord: {
@@ -2572,6 +2580,28 @@ mod tests {
         let (merged, changed) = merge_cloud_profile_settings(&local, 0, &remote);
         assert!(changed);
         assert_eq!(merged.gdrive.preload_count, 10);
+    }
+
+    #[test]
+    fn merges_always_shuffle_from_cloud_profile() {
+        let local = AppSettings::default();
+        assert!(!local.always_shuffle);
+
+        let remote = CloudProfileDoc {
+            app: "Symphotific".to_string(),
+            developer: "fewergvg".to_string(),
+            schema_version: 1,
+            updated_at: 1_796_500_000,
+            settings: CloudProfileSettings {
+                always_shuffle: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (merged, changed) = merge_cloud_profile_settings(&local, 0, &remote);
+        assert!(changed);
+        assert!(merged.always_shuffle);
     }
 
     #[test]

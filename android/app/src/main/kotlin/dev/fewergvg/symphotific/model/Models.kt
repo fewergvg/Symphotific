@@ -185,6 +185,7 @@ data class SpotifyTrackVisual(
 
 data class AppSettings(
     val theme: ThemeMode = ThemeMode.DARK,
+    val alwaysShuffle: Boolean = false,
     val usbBitPerfect: Boolean = true,
     val geminiEnabled: Boolean = true,
     val geminiApiKey: String = "",
